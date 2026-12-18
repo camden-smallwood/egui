@@ -106,7 +106,11 @@ pub struct RenderState {
     /// Wgpu adapter used for rendering.
     pub adapter: wgpu::Adapter,
 
-    /// All the available adapters.
+    /// The adapters [`RenderState::create`] chose from, reduced to the chosen one.
+    ///
+    /// The others are dropped after the choice: on some backends (e.g. DX12) each adapter
+    /// keeps a device open, which keeps every GPU of a hybrid laptop awake.
+    /// See <https://github.com/emilk/egui/issues/8704>.
     ///
     /// This is not available on web.
     /// On web, we always select WebGPU is available, then fall back to WebGL if not.
@@ -260,6 +264,13 @@ impl RenderState {
         };
 
         log_adapter_info(&adapter.get_info());
+
+        // Drop the adapters we didn't choose, see the docs of `available_adapters`.
+        #[cfg(not(target_arch = "wasm32"))]
+        let available_adapters = {
+            drop(available_adapters);
+            vec![adapter.clone()]
+        };
 
         let surface_formats = {
             profiling::scope!("get_capabilities");
