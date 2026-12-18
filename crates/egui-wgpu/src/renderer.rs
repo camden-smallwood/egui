@@ -5,8 +5,6 @@ use ahash::HashMap;
 use bytemuck::Zeroable as _;
 use epaint::{PaintCallbackInfo, Primitive, Vertex, emath::NumExt as _};
 
-use wgpu::util::DeviceExt as _;
-
 // Only implements Send + Sync on wasm32 in order to allow storing wgpu resources on the type map.
 #[cfg(not(all(
     target_arch = "wasm32",
@@ -255,6 +253,17 @@ pub struct Renderer {
     /// Read by the shader when `predictable_texture_filtering` is on.
     texture_flag_buffers: [wgpu::Buffer; NUM_TEXTURE_FLAGS],
 
+    /// Have the contents of [`Self::texture_flag_buffers`] been written?
+    ///
+    /// They are written with the queue at the first upload, instead of at creation
+    /// with `create_buffer_init`, which panics on a lost device.
+    texture_flag_buffers_written: bool,
+
+    /// Did the last [`Self::update_buffers`] fail to upload the meshes?
+    ///
+    /// See [`Self::upload_failed`].
+    upload_failed: bool,
+
     /// Map of egui texture IDs to textures and their associated bindgroups (texture view +
     /// sampler). The texture may be None if the `TextureId` is just a handle to a user-provided
     /// sampler.
@@ -291,14 +300,15 @@ impl Renderer {
             device.create_shader_module(shader)
         };
 
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        // Not `create_buffer_init`: it panics when the device is lost, which can happen at any
+        // time, including while recovering from an earlier loss.
+        // The buffer starts zeroed, which `previous_uniform_buffer_content` records, so
+        // `update_buffers` writes the real content.
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("egui_uniform_buffer"),
-            contents: bytemuck::cast_slice(&[UniformBuffer {
-                screen_size_in_points: [0.0, 0.0],
-                dithering: u32::from(options.dithering),
-                predictable_texture_filtering: u32::from(options.predictable_texture_filtering),
-            }]),
+            size: core::mem::size_of::<UniformBuffer>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
 
         let uniform_bind_group_layout = {
@@ -373,12 +383,13 @@ impl Renderer {
             })
         };
 
+        // Written by `write_texture_flag_buffers`, see `texture_flag_buffers_written`.
         let texture_flag_buffers = core::array::from_fn::<_, NUM_TEXTURE_FLAGS, _>(|flag| {
-            let flag = flag as u32;
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("egui_texture_flags_{flag}")),
-                contents: bytemuck::bytes_of(&[flag, 0, 0, 0]),
-                usage: wgpu::BufferUsages::UNIFORM,
+                size: core::mem::size_of::<[u32; 4]>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             })
         });
 
@@ -541,6 +552,8 @@ impl Renderer {
             uniform_bind_group,
             texture_bind_group_layout,
             texture_flag_buffers,
+            texture_flag_buffers_written: false,
+            upload_failed: false,
             textures: HashMap::default(),
             next_user_texture_id: 0,
             samplers: HashMap::default(),
@@ -566,6 +579,12 @@ impl Renderer {
         screen_descriptor: &ScreenDescriptor,
     ) {
         profiling::function_scope!();
+
+        if self.upload_failed {
+            // The meshes were not uploaded, and the paint callbacks were not prepared:
+            // see `update_buffers`. Draw nothing this frame.
+            return;
+        }
 
         let pixels_per_point = screen_descriptor.pixels_per_point;
         let size_in_pixels = screen_descriptor.size_in_pixels;
@@ -703,6 +722,10 @@ impl Renderer {
     }
 
     /// Should be called before [`Self::render`].
+    ///
+    /// A partial update of a texture this renderer doesn't have is logged and skipped.
+    /// That happens to a new renderer that replaces one on a lost device, until the whole
+    /// textures are uploaded again (see `egui::Context::reupload_all_textures`).
     pub fn update_texture(
         &mut self,
         device: &wgpu::Device,
@@ -711,6 +734,15 @@ impl Renderer {
         image_delta: &epaint::ImageDelta,
     ) {
         profiling::function_scope!();
+
+        self.write_texture_flag_buffers(queue);
+
+        if image_delta.pos.is_some() && !self.textures.contains_key(&id) {
+            log::warn!(
+                "Skipping a partial update of texture {id:?}, which this renderer doesn't have."
+            );
+            return;
+        }
 
         let width = image_delta.image.width() as u32;
         let height = image_delta.image.height() as u32;
@@ -754,10 +786,7 @@ impl Renderer {
                 texture,
                 bind_group,
                 options,
-            } = self
-                .textures
-                .remove(&id)
-                .expect("Tried to update a texture that has not been allocated yet.");
+            } = self.textures.remove(&id).expect("Checked above");
             let texture = texture.expect("Tried to update user texture.");
             let options = options.expect("Tried to update user texture.");
             let origin = wgpu::Origin3d {
@@ -970,6 +999,9 @@ impl Renderer {
     /// [`wgpu::SamplerDescriptor`] options.
     ///
     /// This allows applications to reuse [`epaint::TextureId`]s created with custom sampler options.
+    ///
+    /// If this renderer doesn't have `id`, it is registered with it. That is how an app gives
+    /// its native textures back their old ids in a new renderer, e.g. after a lost GPU device.
     #[expect(clippy::needless_pass_by_value)] // false positive
     pub fn update_egui_texture_from_wgpu_texture_with_sampler_options(
         &mut self,
@@ -979,14 +1011,6 @@ impl Renderer {
         id: epaint::TextureId,
     ) {
         profiling::function_scope!();
-
-        let Texture {
-            bind_group: user_texture_binding,
-            ..
-        } = self
-            .textures
-            .get_mut(&id)
-            .expect("Tried to update a texture that has not been allocated yet.");
 
         let nearest = sampler_descriptor.mag_filter == wgpu::FilterMode::Nearest;
         let wrap_mode = address_mode_wrap_flag(sampler_descriptor.address_mode_u);
@@ -1015,7 +1039,68 @@ impl Renderer {
             ],
         });
 
-        *user_texture_binding = bind_group;
+        if let Some(Texture {
+            bind_group: user_texture_binding,
+            ..
+        }) = self.textures.get_mut(&id)
+        {
+            *user_texture_binding = bind_group;
+        } else {
+            log::debug!("Registering the native texture {id:?}, which this renderer didn't have.");
+            if let epaint::TextureId::User(user_id) = id {
+                // Never hand out this id again from `register_native_texture`.
+                self.next_user_texture_id = self.next_user_texture_id.max(user_id + 1);
+            }
+            self.textures.insert(
+                id,
+                Texture {
+                    texture: None,
+                    bind_group,
+                    options: None,
+                },
+            );
+        }
+    }
+
+    /// Hand out user texture ids after the ones of `previous`.
+    ///
+    /// For a renderer that replaces `previous`, e.g. after a lost GPU device. The app may still
+    /// hold [`epaint::TextureId::User`] ids from the old renderer. They must not name a
+    /// different texture in the new one.
+    pub fn continue_user_texture_ids_after(&mut self, previous: &Self) {
+        self.next_user_texture_id = self.next_user_texture_id.max(previous.next_user_texture_id);
+    }
+
+    /// Did the last [`Self::update_buffers`] fail to upload the meshes?
+    ///
+    /// That happens when the device is lost: wgpu can't make the staging buffers.
+    /// [`Self::render`] then draws nothing, and the paint callbacks were not prepared.
+    /// Skip the frame and recover the device.
+    pub fn upload_failed(&self) -> bool {
+        self.upload_failed
+    }
+
+    /// The id [`Self::register_native_texture`] would hand out next.
+    #[cfg(feature = "winit")]
+    pub(crate) fn next_user_texture_id(&self) -> u64 {
+        self.next_user_texture_id
+    }
+
+    /// Never hand out a [`epaint::TextureId::User`] id below `next_user_texture_id`.
+    #[cfg(feature = "winit")]
+    pub(crate) fn skip_user_texture_ids_below(&mut self, next_user_texture_id: u64) {
+        self.next_user_texture_id = self.next_user_texture_id.max(next_user_texture_id);
+    }
+
+    /// Writes [`Self::texture_flag_buffers`], once.
+    fn write_texture_flag_buffers(&mut self, queue: &wgpu::Queue) {
+        if self.texture_flag_buffers_written {
+            return;
+        }
+        for (flag, buffer) in self.texture_flag_buffers.iter().enumerate() {
+            queue.write_buffer(buffer, 0, bytemuck::bytes_of(&[flag as u32, 0, 0, 0]));
+        }
+        self.texture_flag_buffers_written = true;
     }
 
     /// Uploads the uniform, vertex and index data used by the renderer.
@@ -1031,6 +1116,9 @@ impl Renderer {
         screen_descriptor: &ScreenDescriptor,
     ) -> Vec<wgpu::CommandBuffer> {
         profiling::function_scope!();
+
+        self.upload_failed = false;
+        self.write_texture_flag_buffers(queue);
 
         let screen_size_in_points = screen_descriptor.screen_size_in_points();
 
@@ -1092,11 +1180,14 @@ impl Renderer {
             );
 
             let Some(mut index_buffer_staging) = index_buffer_staging else {
-                panic!(
-                    "Failed to create staging buffer for index data. Index count: {index_count}. Required index buffer size: {required_index_buffer_size}. Actual size {} and capacity: {} (bytes)",
+                // wgpu only fails to make a staging buffer when the device is lost
+                // (out of memory loses it too).
+                log::warn!(
+                    "Failed to create staging buffer for index data, so the device is likely lost. Skipping the frame. Index count: {index_count}. Required index buffer size: {required_index_buffer_size}. Actual size {} and capacity: {} (bytes)",
                     self.index_buffer.buffer.size(),
                     self.index_buffer.capacity
                 );
+                return self.fail_upload();
             };
 
             let mut index_offset = 0;
@@ -1138,11 +1229,13 @@ impl Renderer {
             );
 
             let Some(mut vertex_buffer_staging) = vertex_buffer_staging else {
-                panic!(
-                    "Failed to create staging buffer for vertex data. Vertex count: {vertex_count}. Required vertex buffer size: {required_vertex_buffer_size}. Actual size {} and capacity: {} (bytes)",
+                // See the index buffer above.
+                log::warn!(
+                    "Failed to create staging buffer for vertex data, so the device is likely lost. Skipping the frame. Vertex count: {vertex_count}. Required vertex buffer size: {required_vertex_buffer_size}. Actual size {} and capacity: {} (bytes)",
                     self.vertex_buffer.buffer.size(),
                     self.vertex_buffer.capacity
                 );
+                return self.fail_upload();
             };
 
             let mut vertex_offset = 0;
@@ -1188,6 +1281,16 @@ impl Renderer {
         }
 
         user_cmd_bufs
+    }
+
+    /// Gives up on this frame's upload: see [`Self::upload_failed`].
+    ///
+    /// The paint callbacks are not prepared: they would only make resources on a lost device.
+    fn fail_upload(&mut self) -> Vec<wgpu::CommandBuffer> {
+        self.index_buffer.slices.clear();
+        self.vertex_buffer.slices.clear();
+        self.upload_failed = true;
+        Vec::new()
     }
 }
 
