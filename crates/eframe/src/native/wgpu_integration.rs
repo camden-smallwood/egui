@@ -234,6 +234,10 @@ impl<'app> WgpuWinitApp<'app> {
         {
             create_new.display_handle = Some(Box::new(event_loop.owned_display_handle()));
         }
+        // Keep CPU copies of the textures egui manages, so they can be uploaded again to a new
+        // device when the GPU device is lost. Before anything is painted, so all have a copy.
+        egui_ctx.tex_manager().write().set_retain_images(true);
+
         let mut painter = pollster::block_on(egui_wgpu::winit::Painter::new(
             egui_ctx.clone(),
             wgpu_options,
@@ -451,7 +455,7 @@ impl WinitApp for WgpuWinitApp<'_> {
         self.initialized_all_windows(event_loop);
 
         if let Some(running) = &mut self.running {
-            running.run_ui_and_paint(window_id, event_loop, mode)
+            Ok(running.run_ui_and_paint(window_id, event_loop, mode))
         } else {
             Ok(EventResult::Wait)
         }
@@ -608,12 +612,14 @@ impl WgpuWinitRunning<'_> {
     }
 
     /// This is called both for the root viewport, and all deferred viewports.
+    ///
+    /// It never fails: a GPU problem must not end the app.
     fn run_ui_and_paint(
         &mut self,
         window_id: WindowId,
         event_loop: &ActiveEventLoop,
         mode: PassMode,
-    ) -> Result<EventResult> {
+    ) -> EventResult {
         profiling::function_scope!();
 
         let Some(viewport_id) = self
@@ -623,7 +629,7 @@ impl WgpuWinitRunning<'_> {
             .get(&window_id)
             .copied()
         else {
-            return Ok(EventResult::Wait);
+            return EventResult::Wait;
         };
 
         profiling::finish_frame!();
@@ -648,7 +654,7 @@ impl WgpuWinitRunning<'_> {
 
             if viewport_id != ViewportId::ROOT {
                 let Some(viewport) = viewports.get(&viewport_id) else {
-                    return Ok(EventResult::Wait);
+                    return EventResult::Wait;
                 };
 
                 if viewport.viewport_ui_cb.is_none() {
@@ -657,14 +663,22 @@ impl WgpuWinitRunning<'_> {
                     if let Some(viewport) = viewports.get(&viewport.ids.parent)
                         && let Some(window) = viewport.window.as_ref()
                     {
-                        return Ok(EventResult::RepaintNext(window.id()));
+                        return EventResult::RepaintNext(window.id());
                     }
-                    return Ok(EventResult::Wait);
+                    return EventResult::Wait;
                 }
             }
 
+            recover_lost_device(
+                painter,
+                viewports,
+                viewport_id,
+                pending_deltas,
+                &mut integration.frame,
+            );
+
             let Some(viewport) = viewports.get_mut(&viewport_id) else {
-                return Ok(EventResult::Wait);
+                return EventResult::Wait;
             };
 
             let Viewport {
@@ -678,7 +692,7 @@ impl WgpuWinitRunning<'_> {
             let viewport_ui_cb = viewport_ui_cb.clone();
 
             let Some(window) = window else {
-                return Ok(EventResult::Wait);
+                return EventResult::Wait;
             };
             egui_winit::update_viewport_info(info, &integration.egui_ctx, window, false);
 
@@ -692,11 +706,17 @@ impl WgpuWinitRunning<'_> {
 
             {
                 profiling::scope!("set_window");
-                pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(window))))?;
+                // Not fatal: the app keeps running, and paints again once there is a surface.
+                // E.g. while the GPU device is lost, or a new one can't present to the window.
+                if let Err(err) =
+                    pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(window))))
+                {
+                    log::error!("set_window failed for viewport {viewport_id:?}: {err}");
+                }
             }
 
             let Some(egui_winit) = egui_winit.as_mut() else {
-                return Ok(EventResult::Wait);
+                return EventResult::Wait;
             };
             let mut raw_input = egui_winit.take_egui_input(window);
 
@@ -760,11 +780,11 @@ impl WgpuWinitRunning<'_> {
                     .and_then(|viewport| viewport.window.as_deref()),
             );
 
-            return Ok(if integration.should_close() {
+            return if integration.should_close() {
                 EventResult::CloseRequested
             } else {
                 EventResult::Wait
-            });
+            };
         }
 
         // ------------------------------------------------------------
@@ -816,7 +836,7 @@ impl WgpuWinitRunning<'_> {
         painter.set_present_with_transaction(viewport_id, shows_views_below);
 
         let Some(viewport) = viewports.get_mut(&viewport_id) else {
-            return Ok(EventResult::Wait);
+            return EventResult::Wait;
         };
 
         viewport.info.events.clear(); // they should have been processed
@@ -827,7 +847,7 @@ impl WgpuWinitRunning<'_> {
             ..
         } = viewport
         else {
-            return Ok(EventResult::Wait);
+            return EventResult::Wait;
         };
 
         egui_winit.handle_platform_output_with_event_loop(window, event_loop, platform_output);
@@ -924,9 +944,9 @@ impl WgpuWinitRunning<'_> {
         sleep_if_invisible_or_minimized(window.map(|window| window.as_ref()));
 
         if integration.should_close() {
-            Ok(EventResult::CloseRequested)
+            EventResult::CloseRequested
         } else {
-            Ok(EventResult::Wait)
+            EventResult::Wait
         }
     }
 
@@ -1214,6 +1234,41 @@ fn is_viewport_or_descendant_visible(viewports: &Viewports, viewport_id: Viewpor
             && child.ids.this != viewport_id
             && is_viewport_or_descendant_visible(viewports, child.ids.this)
     })
+}
+
+/// Replaces a lost GPU device, before the UI of `viewport_id` runs.
+///
+/// Only call this before a root or deferred viewport's pass, never in an immediate viewport:
+/// that paints inside its parent's pass, which would then span two devices.
+fn recover_lost_device(
+    painter: &mut egui_wgpu::winit::Painter,
+    viewports: &mut Viewports,
+    viewport_id: ViewportId,
+    pending_deltas: &mut TexturesDelta,
+    frame: &mut crate::Frame,
+) {
+    if painter.device_lost()
+        && let Some(window) = viewports
+            .get(&viewport_id)
+            .and_then(|viewport| viewport.window.clone())
+        && pollster::block_on(painter.recover(viewport_id, &window))
+            == egui_wgpu::winit::RecoverOutcome::Recovered
+    {
+        // The whole textures are uploaded again from the next pass on. They include every
+        // update that is still waiting here, so drop those. Keep the frees.
+        pending_deltas.set.clear();
+        for viewport in viewports.values_mut() {
+            viewport.pending_delta.set.clear();
+            if let Some(egui_winit) = &mut viewport.egui_winit
+                && let Some(max_texture_side) = painter.max_texture_side()
+            {
+                egui_winit.set_max_texture_side(max_texture_side);
+            }
+        }
+        frame.wgpu_render_state = painter.render_state();
+    }
+    frame.wgpu_generation = painter.generation();
+    frame.wgpu_recovery_pending = painter.device_lost();
 }
 
 fn render_immediate_viewport(

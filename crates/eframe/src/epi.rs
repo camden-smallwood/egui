@@ -767,6 +767,14 @@ pub struct Frame {
     #[doc(hidden)]
     pub wgpu_surface_config: Option<egui_wgpu::SurfaceConfig>,
 
+    /// See [`Self::wgpu_generation`].
+    #[cfg(feature = "wgpu_no_default_features")]
+    pub(crate) wgpu_generation: u64,
+
+    /// See [`Self::wgpu_recovery_pending`].
+    #[cfg(feature = "wgpu_no_default_features")]
+    pub(crate) wgpu_recovery_pending: bool,
+
     /// The current [`winit::window::Window`] (i.e. the one the active viewport is rendered to).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) window: Option<std::sync::Arc<winit::window::Window>>,
@@ -833,6 +841,10 @@ impl Frame {
             wgpu_render_state: None,
             #[cfg(feature = "wgpu_no_default_features")]
             wgpu_surface_config: None,
+            #[cfg(feature = "wgpu_no_default_features")]
+            wgpu_generation: 0,
+            #[cfg(feature = "wgpu_no_default_features")]
+            wgpu_recovery_pending: false,
             embedded_views: crate::EmbeddedViews::detached(),
         }
     }
@@ -993,9 +1005,46 @@ impl Frame {
     /// Only available when compiling with the `wgpu` feature and using [`Renderer::Wgpu`].
     ///
     /// Can be used to manage GPU resources for custom rendering with WGPU using [`egui::PaintCallback`]s.
+    ///
+    /// On native, eframe replaces a lost GPU device with a new one, and this then returns the
+    /// new render state. See [`Self::wgpu_generation`].
     #[cfg(feature = "wgpu_no_default_features")]
     pub fn wgpu_render_state(&self) -> Option<&egui_wgpu::RenderState> {
         self.wgpu_render_state.as_ref()
+    }
+
+    /// How many times eframe replaced a lost GPU device with a new one.
+    ///
+    /// A GPU device can be lost, e.g. after the computer sleeps, or when the driver resets.
+    /// On native, eframe then makes a new device, a new [`egui_wgpu::RenderState`] and a new
+    /// [`egui_wgpu::Renderer`], and uploads the textures egui manages again. The app keeps
+    /// running, and nothing is painted until the new device is there.
+    ///
+    /// When this number changes, [`Self::wgpu_render_state`] returns the new render state.
+    /// Make your own GPU resources again on it: those in
+    /// [`egui_wgpu::Renderer::callback_resources`], and the native textures registered with
+    /// [`egui_wgpu::Renderer::register_native_texture`]. The old texture ids are not handed out
+    /// again, and drawing one only logs a warning until it is registered again, e.g. with
+    /// [`egui_wgpu::Renderer::update_egui_texture_from_wgpu_texture`].
+    ///
+    /// The managed textures are uploaded from CPU copies that eframe keeps, see
+    /// [`egui::epaint::TextureManager::set_retain_images`].
+    ///
+    /// Starts at zero, and stays zero on web.
+    #[cfg(feature = "wgpu_no_default_features")]
+    pub fn wgpu_generation(&self) -> u64 {
+        self.wgpu_generation
+    }
+
+    /// Is the GPU device lost, and not replaced with a new one yet?
+    ///
+    /// Nothing is painted while it is. eframe keeps trying to make a new device.
+    /// See [`Self::wgpu_generation`].
+    ///
+    /// Always `false` on web.
+    #[cfg(feature = "wgpu_no_default_features")]
+    pub fn wgpu_recovery_pending(&self) -> bool {
+        self.wgpu_recovery_pending
     }
 
     /// The surface config (present mode, frame latency) the app wants the `wgpu`

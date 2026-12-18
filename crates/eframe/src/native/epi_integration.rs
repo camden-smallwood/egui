@@ -236,6 +236,10 @@ impl EpiIntegration {
                 .then_some(native_options.wgpu_options.surface),
             #[cfg(feature = "wgpu_no_default_features")]
             wgpu_render_state,
+            #[cfg(feature = "wgpu_no_default_features")]
+            wgpu_generation: 0,
+            #[cfg(feature = "wgpu_no_default_features")]
+            wgpu_recovery_pending: false,
             window: Some(Arc::clone(window)),
             raw_display_handle: window.display_handle().map(|h| h.as_raw()),
             raw_window_handle: window.window_handle().map(|h| h.as_raw()),

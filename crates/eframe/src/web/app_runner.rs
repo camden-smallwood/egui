@@ -154,6 +154,12 @@ impl AppRunner {
             #[cfg(feature = "wgpu_no_default_features")]
             wgpu_render_state,
 
+            #[cfg(feature = "wgpu_no_default_features")]
+            wgpu_generation: 0,
+
+            #[cfg(feature = "wgpu_no_default_features")]
+            wgpu_recovery_pending: false,
+
             embedded_views,
         };
 
