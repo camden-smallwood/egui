@@ -85,3 +85,7 @@ windows = { workspace = true, optional = true, features = [
   "Win32_Graphics_DirectComposition",
   "Win32_System_LibraryLoader",
 ] }
+
+[dev-dependencies]
+egui = { workspace = true, features = ["default_fonts"] }
+pollster.workspace = true
