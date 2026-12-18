@@ -16,6 +16,18 @@ pub struct TextureManager {
     /// Information about currently allocated textures.
     metas: ahash::HashMap<TextureId, TextureMeta>,
 
+    /// Whether to keep a CPU copy of every allocated texture in [`Self::images`].
+    ///
+    /// See [`Self::set_retain_images`].
+    retain_images: bool,
+
+    /// The current contents of each allocated texture, kept when [`Self::retain_images`] is on.
+    ///
+    /// Partial updates are applied to these copies, so they always match what the painter
+    /// was told to upload. [`Self::request_full_reupload`] uses them to restore the textures
+    /// in a new painter, e.g. after a lost GPU device.
+    images: ahash::HashMap<TextureId, ImageData>,
+
     delta: TexturesDelta,
 }
 
@@ -43,6 +55,9 @@ impl TextureManager {
             options,
         });
 
+        if self.retain_images {
+            self.images.insert(id, image.clone());
+        }
         self.delta.push(id, ImageDelta::full(image, options));
         id
     }
@@ -62,6 +77,15 @@ impl TextureManager {
                 meta.resolution = delta.image.resolution();
                 meta.bytes_per_pixel = delta.image.bytes_per_pixel();
             }
+            if self.retain_images {
+                if let Some(pos) = delta.pos {
+                    if let Some(image) = self.images.get_mut(&id) {
+                        apply_partial_delta(image, pos, &delta.image);
+                    }
+                } else {
+                    self.images.insert(id, delta.image.clone());
+                }
+            }
             self.delta.push(id, delta);
         } else {
             debug_assert!(false, "Tried setting texture {id:?} which is not allocated");
@@ -75,6 +99,7 @@ impl TextureManager {
             meta.retain_count -= 1;
             if meta.retain_count == 0 {
                 entry.remove();
+                self.images.remove(&id);
                 self.delta.free(id);
             }
         } else {
@@ -94,6 +119,55 @@ impl TextureManager {
                 "Tried retaining texture {id:?} which is not allocated",
             );
         }
+    }
+
+    /// Keep a CPU copy of every allocated texture, or stop doing so.
+    ///
+    /// Off by default. With it on, [`Self::request_full_reupload`] can restore every texture
+    /// in a new painter, e.g. after a lost GPU device, including the font atlas.
+    /// The cost is memory: about the size of all allocated textures.
+    /// The copies share their pixels with the images given to [`Self::alloc`] and
+    /// [`Self::set`] until a partial update changes them.
+    ///
+    /// Turn it on before allocating textures: a texture allocated while it is off has no copy
+    /// until its next whole update. Turning it off drops all the copies.
+    pub fn set_retain_images(&mut self, retain_images: bool) {
+        self.retain_images = retain_images;
+        if !retain_images {
+            self.images.clear();
+        }
+    }
+
+    /// Does this keep a CPU copy of every allocated texture? See [`Self::set_retain_images`].
+    pub fn retains_images(&self) -> bool {
+        self.retain_images
+    }
+
+    /// The CPU copy of a texture, if [`Self::set_retain_images`] is on and it has one.
+    pub fn retained_image(&self, id: TextureId) -> Option<&ImageData> {
+        self.images.get(&id)
+    }
+
+    /// Queue a whole upload of every allocated texture that has a CPU copy.
+    ///
+    /// Use this when the painter lost its textures while this manager stayed alive,
+    /// e.g. after the GPU device was lost and a new one was made.
+    /// It replaces every queued `set` of the next [`Self::take_delta`] with one whole delta per
+    /// texture, from the copy kept by [`Self::set_retain_images`]. That copy already includes
+    /// every queued update. Queued frees are kept.
+    ///
+    /// Textures without a copy (retention was off when they were last set) are not queued.
+    /// Returns how many textures were queued.
+    pub fn request_full_reupload(&mut self) -> usize {
+        self.delta.set.clear();
+        #[expect(clippy::iter_over_hash_type)] // Order doesn't matter: one delta per id.
+        for (id, image) in &self.images {
+            if let Some(meta) = self.metas.get(id) {
+                self.delta
+                    .push(*id, ImageDelta::full(image.clone(), meta.options));
+            }
+        }
+        self.delta.set.len()
     }
 
     /// Take and reset changes since last frame.
@@ -116,6 +190,28 @@ impl TextureManager {
     /// Total number of allocated textures.
     pub fn num_allocated(&self) -> usize {
         self.metas.len()
+    }
+}
+
+/// Writes `patch` into `image` at `pos`, as a painter applies a partial [`ImageDelta`].
+fn apply_partial_delta(image: &mut ImageData, pos: [usize; 2], patch: &ImageData) {
+    match (image, patch) {
+        (ImageData::Color(image), ImageData::Color(patch)) => {
+            let image = alloc::sync::Arc::make_mut(image);
+            let [x, y] = pos;
+            let [image_width, image_height] = image.resolution();
+            let [patch_width, patch_height] = patch.resolution();
+            if patch_width == 0 || image_width < x + patch_width || image_height < y + patch_height
+            {
+                // `set` already debug-asserts this. Painters reject it too, so keep the copy.
+                return;
+            }
+            let pixels = image.pixels_mut();
+            for (row, src) in patch.pixels().chunks_exact(patch_width).enumerate() {
+                let dst = (y + row) * image_width + x;
+                pixels[dst..dst + patch_width].copy_from_slice(src);
+            }
+        }
     }
 }
 
@@ -376,5 +472,269 @@ impl core::fmt::Debug for TexturesDelta {
             debug_struct.field("free", &self.free);
         }
         debug_struct.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Color32, ColorImage};
+
+    fn take(manager: &mut TextureManager) -> TexturesDelta {
+        manager.take_delta()
+    }
+
+    /// The whole deltas of `delta`, by id. Clears it so its drop check passes.
+    fn whole_images(mut delta: TexturesDelta) -> HashMap<TextureId, ColorImage> {
+        let images = delta
+            .set
+            .iter()
+            .map(|(id, deltas)| {
+                assert_eq!(deltas.len(), 1, "{id:?} should have exactly one delta");
+                assert!(deltas[0].is_whole(), "{id:?} should get a whole delta");
+                let ImageData::Color(image) = &deltas[0].image;
+                (*id, (**image).clone())
+            })
+            .collect();
+        delta.clear();
+        images
+    }
+
+    fn filled(size: [usize; 2], color: Color32) -> ColorImage {
+        ColorImage::filled(size, color)
+    }
+
+    #[test]
+    fn retention_is_off_by_default() {
+        let mut manager = TextureManager::default();
+        assert!(!manager.retains_images());
+        let id = manager.alloc(
+            "a".to_owned(),
+            filled([2, 2], Color32::RED).into(),
+            TextureOptions::NEAREST,
+        );
+        take(&mut manager).clear();
+
+        assert!(manager.retained_image(id).is_none());
+        assert_eq!(manager.request_full_reupload(), 0);
+        assert!(take(&mut manager).is_empty());
+    }
+
+    #[test]
+    fn retained_image_follows_alloc_whole_and_partial_sets() {
+        let mut manager = TextureManager::default();
+        manager.set_retain_images(true);
+        let id = manager.alloc(
+            "a".to_owned(),
+            filled([3, 2], Color32::BLACK).into(),
+            TextureOptions::NEAREST,
+        );
+        let ImageData::Color(retained) = manager.retained_image(id).unwrap();
+        assert_eq!(**retained, filled([3, 2], Color32::BLACK));
+
+        // A whole update replaces the copy, including its size.
+        manager.set(
+            id,
+            ImageDelta::full(filled([4, 3], Color32::BLUE), TextureOptions::NEAREST),
+        );
+        // Two overlapping partial updates, applied in order.
+        manager.set(
+            id,
+            ImageDelta::partial(
+                [1, 1],
+                filled([2, 2], Color32::RED),
+                TextureOptions::NEAREST,
+            ),
+        );
+        manager.set(
+            id,
+            ImageDelta::partial(
+                [2, 0],
+                filled([2, 2], Color32::GREEN),
+                TextureOptions::NEAREST,
+            ),
+        );
+        take(&mut manager).clear();
+
+        let b = Color32::BLUE;
+        let r = Color32::RED;
+        let g = Color32::GREEN;
+        #[rustfmt::skip]
+        let expected = ColorImage::new([4, 3], vec![
+            b, b, g, g,
+            b, r, g, g,
+            b, r, r, b,
+        ]);
+        let ImageData::Color(retained) = manager.retained_image(id).unwrap();
+        assert_eq!(**retained, expected);
+    }
+
+    #[test]
+    fn partial_update_does_not_change_the_image_it_was_given() {
+        let mut manager = TextureManager::default();
+        manager.set_retain_images(true);
+        let original = alloc::sync::Arc::new(filled([2, 2], Color32::BLACK));
+        let id = manager.alloc(
+            "a".to_owned(),
+            ImageData::Color(alloc::sync::Arc::clone(&original)),
+            TextureOptions::NEAREST,
+        );
+        manager.set(
+            id,
+            ImageDelta::partial(
+                [0, 0],
+                filled([1, 1], Color32::WHITE),
+                TextureOptions::NEAREST,
+            ),
+        );
+        // The full delta queued by `alloc` must still upload the original pixels.
+        let mut delta = take(&mut manager);
+        let ImageData::Color(queued) = &delta.set[&id][0].image;
+        assert_eq!(**queued, filled([2, 2], Color32::BLACK));
+        assert_eq!(*original, filled([2, 2], Color32::BLACK));
+        delta.clear();
+
+        let ImageData::Color(retained) = manager.retained_image(id).unwrap();
+        assert_eq!(retained.pixels()[0], Color32::WHITE);
+    }
+
+    #[test]
+    fn full_reupload_has_one_whole_delta_per_live_texture() {
+        let mut manager = TextureManager::default();
+        manager.set_retain_images(true);
+        // The font atlas is `TextureId::default()`, allocated first and then set as a whole.
+        let font = manager.alloc(
+            "font".to_owned(),
+            filled([0, 0], Color32::TRANSPARENT).into(),
+            TextureOptions::LINEAR,
+        );
+        assert_eq!(font, TextureId::default());
+        manager.set(
+            font,
+            ImageDelta::full(filled([4, 4], Color32::WHITE), TextureOptions::LINEAR),
+        );
+        let kept = manager.alloc(
+            "kept".to_owned(),
+            filled([1, 1], Color32::RED).into(),
+            TextureOptions::NEAREST,
+        );
+        let retained_twice = manager.alloc(
+            "retained twice".to_owned(),
+            filled([1, 1], Color32::GREEN).into(),
+            TextureOptions::NEAREST,
+        );
+        let freed = manager.alloc(
+            "freed".to_owned(),
+            filled([1, 1], Color32::BLUE).into(),
+            TextureOptions::NEAREST,
+        );
+        take(&mut manager).clear();
+
+        manager.retain(retained_twice);
+        manager.free(retained_twice);
+        manager.free(freed);
+        assert!(manager.retained_image(freed).is_none());
+
+        // A partial font update waiting in the delta is folded into the whole re-upload.
+        manager.set(
+            font,
+            ImageDelta::partial(
+                [0, 0],
+                filled([1, 1], Color32::BLACK),
+                TextureOptions::LINEAR,
+            ),
+        );
+        assert_eq!(manager.request_full_reupload(), 3);
+
+        let mut delta = take(&mut manager);
+        assert!(delta.free.contains(&freed), "queued frees are kept");
+        delta.free.clear();
+        let images = whole_images(delta);
+        assert_eq!(images.len(), 3);
+        assert_eq!(images[&font].resolution(), [4, 4]);
+        assert_eq!(images[&font].pixels()[0], Color32::BLACK);
+        assert_eq!(images[&font].pixels()[1], Color32::WHITE);
+        assert_eq!(images[&kept], filled([1, 1], Color32::RED));
+        assert_eq!(images[&retained_twice], filled([1, 1], Color32::GREEN));
+    }
+
+    #[test]
+    fn full_reupload_keeps_the_texture_options() {
+        let mut manager = TextureManager::default();
+        manager.set_retain_images(true);
+        let id = manager.alloc(
+            "a".to_owned(),
+            filled([1, 1], Color32::RED).into(),
+            TextureOptions::NEAREST_REPEAT,
+        );
+        take(&mut manager).clear();
+        manager.request_full_reupload();
+        let mut delta = take(&mut manager);
+        assert_eq!(delta.set[&id][0].options, TextureOptions::NEAREST_REPEAT);
+        delta.clear();
+    }
+
+    #[test]
+    fn turning_retention_off_drops_the_copies() {
+        let mut manager = TextureManager::default();
+        manager.set_retain_images(true);
+        let id = manager.alloc(
+            "a".to_owned(),
+            filled([1, 1], Color32::RED).into(),
+            TextureOptions::NEAREST,
+        );
+        take(&mut manager).clear();
+        manager.set_retain_images(false);
+        assert!(manager.retained_image(id).is_none());
+        assert_eq!(manager.request_full_reupload(), 0);
+    }
+
+    /// The order a painter sees after a device loss: partial deltas that were never applied,
+    /// then the whole re-upload. A whole delta must replace them, and later partials must
+    /// follow it.
+    #[test]
+    fn reupload_appended_after_stale_partials_replaces_them() {
+        let mut manager = TextureManager::default();
+        manager.set_retain_images(true);
+        let id = manager.alloc(
+            "a".to_owned(),
+            filled([2, 2], Color32::BLACK).into(),
+            TextureOptions::NEAREST,
+        );
+        take(&mut manager).clear();
+
+        // Deltas the painter could not apply while the device was lost.
+        manager.set(
+            id,
+            ImageDelta::partial(
+                [0, 0],
+                filled([1, 1], Color32::RED),
+                TextureOptions::NEAREST,
+            ),
+        );
+        let mut pending = take(&mut manager);
+
+        manager.request_full_reupload();
+        manager.set(
+            id,
+            ImageDelta::partial(
+                [1, 1],
+                filled([1, 1], Color32::GREEN),
+                TextureOptions::NEAREST,
+            ),
+        );
+        pending.append(take(&mut manager));
+
+        let deltas = &pending.set[&id];
+        assert_eq!(deltas.len(), 2);
+        assert!(deltas[0].is_whole());
+        let ImageData::Color(whole) = &deltas[0].image;
+        assert_eq!(
+            whole.pixels()[0],
+            Color32::RED,
+            "the copy includes the stale partial"
+        );
+        assert_eq!(deltas[1].pos, Some([1, 1]));
+        pending.clear();
     }
 }

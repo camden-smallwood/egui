@@ -2920,6 +2920,24 @@ impl Context {
         self.read(|ctx| Arc::clone(&ctx.tex_manager.0))
     }
 
+    /// Queue a whole upload of every texture egui manages, including the font atlas.
+    ///
+    /// For integrations whose painter lost its textures, e.g. after the GPU device was lost
+    /// and a new one was made. The uploads arrive in the [`FullOutput::textures_delta`] of
+    /// the next pass. Any `set` deltas the painter did not apply yet are covered by them and
+    /// can be dropped.
+    ///
+    /// This needs CPU copies of the textures:
+    /// see [`epaint::TextureManager::set_retain_images`]. eframe keeps them with its `wgpu`
+    /// renderer. Textures without a copy are not uploaded.
+    ///
+    /// Returns how many textures were queued.
+    pub fn reupload_all_textures(&self) -> usize {
+        let count = self.tex_manager().write().request_full_reupload();
+        self.request_repaint();
+        count
+    }
+
     // ---------------------------------------------------------------------
 
     /// Constrain the position of a window/area so it fits within the provided boundary.
