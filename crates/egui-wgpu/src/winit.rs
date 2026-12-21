@@ -4,7 +4,7 @@
 use crate::{RenderState, SurfaceConfig, SurfaceErrorAction, WgpuConfiguration, renderer};
 use crate::{RendererOptions, capture::CaptureState};
 use core::num::NonZeroU32;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use egui::{Context, ViewportId, ViewportIdMap, ViewportIdSet};
 use std::sync::Arc;
@@ -31,7 +31,6 @@ struct SurfaceState {
     topmost_visual: Option<TopmostVisual>,
 
     transparent: bool,
-    alpha_mode: wgpu::CompositeAlphaMode,
     width: u32,
     height: u32,
     resizing: bool,
@@ -39,11 +38,127 @@ struct SurfaceState {
     /// See [`Painter::set_present_with_transaction`].
     present_with_transaction: bool,
 
+    configuration: SurfaceConfigurationStatus,
     needs_reconfigure: bool,
-    needs_recreate: bool,
+    recreation: SurfaceRecreation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceConfigurationStatus {
+    Unconfigured,
+    Incompatible,
+    #[cfg(not(target_arch = "wasm32"))]
+    ValidationFailed,
+    Configured,
+}
+
+/// Native wgpu reports validation from `Surface::configure` through the device's error sink.
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_surface_configuration(
+    device: &wgpu::Device,
+    configure: impl FnOnce(),
+) -> SurfaceConfigurationStatus {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    configure();
+
+    // wgpu-core pops immediately and returns a ready future. Never wait for GPU work here.
+    let mut result = core::pin::pin!(scope.pop());
+    let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+    match result.as_mut().poll(&mut context) {
+        core::task::Poll::Ready(None) => SurfaceConfigurationStatus::Configured,
+        core::task::Poll::Ready(Some(err)) => {
+            log::debug!("Couldn't configure the wgpu surface: {err}");
+            SurfaceConfigurationStatus::ValidationFailed
+        }
+        core::task::Poll::Pending => {
+            log::warn!("wgpu surface configuration validation did not complete synchronously");
+            SurfaceConfigurationStatus::ValidationFailed
+        }
+    }
+}
+
+#[derive(Default)]
+struct SurfaceRecreation {
+    needed: bool,
+    retry: Option<Retry>,
+}
+
+impl SurfaceRecreation {
+    fn is_due(&self, now: Instant) -> bool {
+        self.needed
+            && self
+                .retry
+                .as_ref()
+                .is_none_or(|retry| now >= retry.next_try_at)
+    }
+
+    fn defer(&mut self, now: Instant) -> Instant {
+        let failed_attempts = self
+            .retry
+            .as_ref()
+            .map_or(1, |retry| retry.failed_attempts.saturating_add(1));
+        let next_try_at = now + recovery_backoff(failed_attempts);
+        self.needed = true;
+        self.retry = Some(Retry {
+            failed_attempts,
+            next_try_at,
+        });
+        next_try_at
+    }
+}
+
+/// A removed adapter can fail acquisitions before we hear from its loss callback.
+/// Count consecutive failures per viewport on the current device, even if a
+/// status handler asks us to replace the surface between acquisitions.
+#[derive(Default)]
+struct Acquisition {
+    validation_failures: ViewportIdMap<u8>,
+}
+
+impl Acquisition {
+    /// Returns `None` when a device we own should be replaced.
+    fn surface_error_action(
+        &mut self,
+        viewport_id: ViewportId,
+        status: &wgpu::CurrentSurfaceTexture,
+        config: &WgpuConfiguration,
+    ) -> Option<SurfaceErrorAction> {
+        if matches!(config.wgpu_setup, crate::WgpuSetup::CreateNew(_)) {
+            if matches!(status, wgpu::CurrentSurfaceTexture::Validation) {
+                const MAX_VALIDATION_FAILURES: u8 = 3;
+                let failures = self.validation_failures.entry(viewport_id).or_default();
+                *failures = failures.saturating_add(1);
+                if *failures >= MAX_VALIDATION_FAILURES {
+                    return None;
+                }
+            } else {
+                self.reset(viewport_id);
+            }
+        }
+        Some((config.on_surface_status)(status))
+    }
+
+    fn reset(&mut self, viewport_id: ViewportId) {
+        self.validation_failures.remove(&viewport_id);
+    }
 }
 
 impl SurfaceState {
+    const REQUIRED_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT;
+
+    fn is_configured(&self) -> bool {
+        self.configuration == SurfaceConfigurationStatus::Configured
+    }
+
+    fn supports_render_target(
+        capabilities: &wgpu::SurfaceCapabilities,
+        format: wgpu::TextureFormat,
+    ) -> bool {
+        capabilities.formats.contains(&format)
+            && capabilities.usages.contains(Self::REQUIRED_USAGE)
+            && !capabilities.present_modes.is_empty()
+    }
+
     /// Makes a Metal surface present in the current Core Animation transaction, or not.
     ///
     /// Does nothing for other surfaces.
@@ -136,56 +251,74 @@ fn wait_for_readback(device: &wgpu::Device, submission: wgpu::SubmissionIndex) {
 /// device it makes.
 #[derive(Default)]
 struct LossState {
-    /// Set when the current device is lost, until [`Painter::recover`] replaces it.
-    lost: AtomicBool,
-
-    /// Counts the devices the painter made. A callback of an older device is ignored.
-    device_serial: AtomicU64,
-
-    /// Set by [`Painter::destroy`]: a device destroyed at shutdown is not a loss.
-    shutting_down: AtomicBool,
+    /// The device serial and the loss/shutdown flags must change atomically: a callback
+    /// can run concurrently with the painter replacing the device.
+    status: AtomicU64,
 }
 
 impl LossState {
-    fn is_current(&self, device_serial: u64) -> bool {
-        self.device_serial.load(Ordering::Acquire) == device_serial
+    const LOST: u64 = 1;
+    const SHUTTING_DOWN: u64 = 2;
+    const SERIAL_STEP: u64 = 4;
+
+    fn device_serial(&self) -> u64 {
+        self.status.load(Ordering::Acquire) & !(Self::SERIAL_STEP - 1)
     }
 
-    fn mark_lost(&self) {
-        if !self.shutting_down.load(Ordering::Acquire) {
-            self.lost.store(true, Ordering::Release);
-        }
+    fn lost(&self) -> bool {
+        self.status.load(Ordering::Acquire) & Self::LOST != 0
+    }
+
+    fn replace_device(&self) {
+        let status = self.status.load(Ordering::Acquire) & !Self::LOST;
+        self.status
+            .store(status.wrapping_add(Self::SERIAL_STEP), Ordering::Release);
+    }
+
+    fn mark_lost(&self, serial: u64) -> bool {
+        self.status
+            .compare_exchange(
+                serial,
+                serial | Self::LOST,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn shut_down(&self) {
+        self.status.fetch_or(Self::SHUTTING_DOWN, Ordering::AcqRel);
     }
 }
 
-/// Watches a device the painter made, so its loss sets [`LossState::lost`].
+/// Watches a device the painter made, so its loss sets the flag and wakes the event loop.
 ///
 /// Also installs an uncaptured-error handler. While the device is lost it logs and ignores
 /// errors: wgpu reports some as validation errors, e.g. a write to a buffer made after the
 /// loss. Otherwise it does what wgpu's default handler does, which is to panic.
-fn watch_device(loss: &Arc<LossState>, device: &wgpu::Device) {
-    let device_serial = loss.device_serial.load(Ordering::Acquire);
+fn watch_device(
+    loss: &Arc<LossState>,
+    device: &wgpu::Device,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    let device_serial = loss.device_serial();
 
     let state = Arc::clone(loss);
     device.set_device_lost_callback(move |reason, message| {
-        // Only set a flag here: wgpu calls this on whatever thread hit the loss,
-        // possibly while it, or egui, holds a lock.
-        if state.shutting_down.load(Ordering::Acquire) {
-            log::debug!("wgpu device destroyed at shutdown ({reason:?}): {message}");
-        } else if state.is_current(device_serial) {
+        // Do not enter egui here: wgpu may call us while it or egui holds a lock.
+        if state.mark_lost(device_serial) {
+            if let Some(wake) = &wake {
+                wake();
+            }
             log::warn!("wgpu device lost ({reason:?}): {message}");
-            state.mark_lost();
         } else {
-            log::debug!("A replaced wgpu device was lost ({reason:?}): {message}");
+            log::debug!("A retired wgpu device was lost ({reason:?}): {message}");
         }
     });
 
     let state = Arc::clone(loss);
     device.on_uncaptured_error(Arc::new(move |err| {
-        if state.lost.load(Ordering::Acquire)
-            || state.shutting_down.load(Ordering::Acquire)
-            || !state.is_current(device_serial)
-        {
+        if state.status.load(Ordering::Acquire) != device_serial {
             log::debug!("Ignoring a wgpu error on a lost device: {err}");
             return;
         }
@@ -195,7 +328,7 @@ fn watch_device(loss: &Arc<LossState>, device: &wgpu::Device) {
     }));
 }
 
-/// How long [`Painter::recover`] waits before trying again, after `failed_attempts` failures.
+/// How long device and surface recovery wait after `failed_attempts` failures.
 ///
 /// It never gives up: a GPU can take a while to come back, e.g. after the computer wakes.
 fn recovery_backoff(failed_attempts: u32) -> Duration {
@@ -209,9 +342,8 @@ fn recovery_backoff(failed_attempts: u32) -> Duration {
     }
 }
 
-/// A recovery from a lost device, in progress.
-struct Recovery {
-    /// How many attempts to make a new device failed.
+struct Retry {
+    /// How many attempts failed.
     failed_attempts: u32,
 
     /// When to try again.
@@ -289,8 +421,14 @@ pub struct Painter {
     /// See [`LossState`].
     loss: Arc<LossState>,
 
+    device_loss_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+
+    surface_retry_wake: Option<Arc<dyn Fn(ViewportId, Instant) + Send + Sync>>,
+
+    acquisition: Acquisition,
+
     /// `Some` from when the painter notices a lost device until it is replaced.
-    recovery: Option<Recovery>,
+    recovery: Option<Retry>,
 
     /// See [`Self::generation`].
     generation: u64,
@@ -303,18 +441,7 @@ pub struct Painter {
     ///
     /// The app may still hold ids of a replaced renderer.
     next_user_texture_id: u64,
-
-    /// How many frames in a row could not be acquired with
-    /// [`wgpu::CurrentSurfaceTexture::Validation`]. See [`MAX_VALIDATION_FAILURES`].
-    validation_failures: u32,
 }
-
-/// After this many frames in a row that fail to acquire with
-/// [`wgpu::CurrentSurfaceTexture::Validation`], the device is treated as lost and replaced.
-///
-/// A surface can stop working with its device without wgpu reporting the device as lost,
-/// e.g. when its adapter goes away.
-const MAX_VALIDATION_FAILURES: u32 = 3;
 
 // Compile-time check that `Painter` is `Send + Sync`.
 // The Windows-only `TopmostVisual` can easily break this, so check it on Windows too.
@@ -362,22 +489,61 @@ impl Painter {
             msaa_texture_view: Default::default(),
 
             loss: Default::default(),
+            device_loss_wake: None,
+            surface_retry_wake: None,
+            acquisition: Default::default(),
             recovery: None,
             generation: 0,
             surface_settings_to_restore: Default::default(),
             next_user_texture_id: 0,
-            validation_failures: 0,
+        }
+    }
+
+    /// Set before creating the first surface. Called by wgpu to wake a sleeping event loop
+    /// when a device reports loss. The callback must only post an event, without entering egui
+    /// or wgpu.
+    #[doc(hidden)] // Used by eframe's native event loop.
+    pub fn set_device_loss_wake(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.device_loss_wake = Some(Arc::new(wake));
+    }
+
+    /// Schedule surface retries independently of egui's pass-scoped repaint requests.
+    #[doc(hidden)] // Used by eframe's native event loop.
+    pub fn set_surface_retry_wake(
+        &mut self,
+        wake: impl Fn(ViewportId, Instant) + Send + Sync + 'static,
+    ) {
+        self.surface_retry_wake = Some(Arc::new(wake));
+    }
+
+    fn schedule_surface_retry(&self, viewport_id: ViewportId, at: Instant) {
+        if let Some(wake) = &self.surface_retry_wake {
+            wake(viewport_id, at);
+        } else {
+            let delay = at.saturating_duration_since(Instant::now());
+            self.context.request_repaint_after_for(delay, viewport_id);
         }
     }
 
     /// Is the device lost, and not replaced yet? See [`Self::recover`].
     pub fn device_lost(&self) -> bool {
-        self.loss.lost.load(Ordering::Acquire) || self.recovery.is_some()
+        self.loss.lost() || self.recovery.is_some()
     }
 
     /// Does [`Self::recover`] have work to do? Same as [`Self::device_lost`].
     pub fn recovery_pending(&self) -> bool {
         self.device_lost()
+    }
+
+    /// When to call [`Self::recover`] again, if recovery is pending.
+    ///
+    /// Native event loops can use this deadline even if their regular egui repaint was
+    /// advanced by another viewport or no UI pass is running.
+    pub fn recovery_retry_at(&self) -> Option<Instant> {
+        self.recovery
+            .as_ref()
+            .map(|recovery| recovery.next_try_at)
+            .or_else(|| self.device_lost().then(Instant::now))
     }
 
     /// How many times [`Self::recover`] replaced a lost device.
@@ -392,9 +558,9 @@ impl Painter {
     ///
     /// Returns [`Self::device_lost`].
     fn notice_device_loss(&mut self) -> bool {
-        if self.recovery.is_none() && self.loss.lost.load(Ordering::Acquire) {
+        if self.recovery.is_none() && self.loss.lost() {
             log::warn!("The wgpu device was lost. egui will make a new one.");
-            self.recovery = Some(Recovery {
+            self.recovery = Some(Retry {
                 failed_attempts: 0,
                 next_try_at: Instant::now(),
             });
@@ -429,11 +595,9 @@ impl Painter {
             return RecoverOutcome::NotYet;
         }
 
+        // Retire the callbacks even if releasing the old device triggers one.
+        self.loss.replace_device();
         self.release_device();
-
-        // From here on, only the new device can be lost.
-        self.loss.device_serial.fetch_add(1, Ordering::AcqRel);
-        self.loss.lost.store(false, Ordering::Release);
 
         match self.create_device(viewport_id, window).await {
             Ok(()) => {
@@ -458,16 +622,16 @@ impl Painter {
             }
             Err(err) => {
                 // Without a device, the next attempt starts from scratch again.
+                self.loss.replace_device();
                 self.release_device();
-                self.loss.lost.store(true, Ordering::Release);
 
-                let recovery = self.recovery.get_or_insert(Recovery {
+                let recovery = self.recovery.get_or_insert(Retry {
                     failed_attempts: 0,
                     next_try_at: now,
                 });
-                recovery.failed_attempts += 1;
+                recovery.failed_attempts = recovery.failed_attempts.saturating_add(1);
                 let delay = recovery_backoff(recovery.failed_attempts);
-                recovery.next_try_at = now + delay;
+                recovery.next_try_at = Instant::now() + delay;
                 // Warn for the first attempts, then about once a minute.
                 let level = if recovery.failed_attempts <= 5
                     || recovery.failed_attempts.is_multiple_of(12)
@@ -497,6 +661,7 @@ impl Painter {
         }
         // Drop the surfaces before making new ones: some backends allow only one per window.
         self.surfaces.clear();
+        self.acquisition.validation_failures.clear();
         self.depth_texture_view.clear();
         self.msaa_texture_view.clear();
         self.screen_capture_state = None;
@@ -528,36 +693,31 @@ impl Painter {
         // or replaced (e.g. a new DXGI factory on DX12).
         self.instance = self.config.wgpu_setup.new_instance().await;
 
-        let (surface, topmost_visual) = self
-            .create_surface(Arc::clone(window))
-            .map_err(|err| err.to_string())?;
-        let render_state =
-            RenderState::create(&self.config, &self.instance, Some(&surface), self.options)
-                .await
-                .map_err(|err| err.to_string())?;
-        self.install_render_state(render_state);
-        if self.loss.lost.load(Ordering::Acquire) {
-            return Err("the new device was lost right away".to_owned());
+        // Use the startup path, including its fallback from a DirectComposition
+        // visual to a normal HWND surface if adapter or device selection fails.
+        self.add_window_surface(viewport_id, window, |instance| {
+            Ok(instance.create_surface(Arc::clone(window))?)
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+        if self.loss.lost()
+            || self.surfaces.get(&viewport_id).is_some_and(|surface| {
+                !surface.is_configured() && surface.width > 0 && surface.height > 0
+            })
+        {
+            return Err("the new device could not configure the window surface".to_owned());
         }
-
-        let size = surface_size(window);
-        self.install_surface(
-            surface,
-            topmost_visual,
-            viewport_id,
-            size.width,
-            size.height,
-            false,
-            self.support_transparent_backbuffer,
-        );
-        self.restore_surface_settings(viewport_id);
         Ok(())
     }
 
     /// Makes `render_state` the current one, and watches its device.
     fn install_render_state(&mut self, render_state: RenderState) {
         if matches!(self.config.wgpu_setup, crate::WgpuSetup::CreateNew(_)) {
-            watch_device(&self.loss, &render_state.device);
+            watch_device(
+                &self.loss,
+                &render_state.device,
+                self.device_loss_wake.clone(),
+            );
         }
         render_state
             .renderer
@@ -583,7 +743,7 @@ impl Painter {
         self.render_state.clone()
     }
 
-    /// The surface configuration (present mode, frame latency) the surfaces are configured with.
+    /// The requested surface configuration (present mode, frame latency).
     pub fn surface_config(&self) -> SurfaceConfig {
         self.config.surface
     }
@@ -603,6 +763,7 @@ impl Painter {
         #[expect(clippy::iter_over_hash_type)]
         for surface in self.surfaces.values_mut() {
             surface.needs_reconfigure = true;
+            surface.recreation.needed |= !surface.is_configured();
         }
     }
 
@@ -622,9 +783,6 @@ impl Painter {
     ///
     /// This is cheap to call every frame.
     pub fn set_transparent(&mut self, viewport_id: ViewportId, transparent: bool) {
-        let Some(render_state) = &self.render_state else {
-            return;
-        };
         let Some(surface) = self.surfaces.get_mut(&viewport_id) else {
             return;
         };
@@ -636,7 +794,6 @@ impl Painter {
         }
 
         surface.transparent = transparent;
-        surface.alpha_mode = Self::alpha_mode(&surface.surface, render_state, transparent);
         surface.needs_reconfigure = true;
     }
 
@@ -674,38 +831,58 @@ impl Painter {
         surface.needs_reconfigure = true;
     }
 
-    /// The alpha mode for `surface`. If `transparent`, it is one that keeps the alpha, if the
-    /// surface supports one.
-    fn alpha_mode(
-        surface: &wgpu::Surface<'static>,
-        render_state: &RenderState,
-        transparent: bool,
-    ) -> wgpu::CompositeAlphaMode {
-        if !transparent {
-            return wgpu::CompositeAlphaMode::Auto;
-        }
-        let supported_alpha_modes = surface.get_capabilities(&render_state.adapter).alpha_modes;
-        // Prefer pre multiplied over post multiplied!
-        if supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
-            wgpu::CompositeAlphaMode::PreMultiplied
-        } else if supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
-            wgpu::CompositeAlphaMode::PostMultiplied
-        } else {
-            log::warn!(
-                "A transparent surface was requested, but the active wgpu surface does not support a `CompositeAlphaMode` with transparency."
-            );
-            wgpu::CompositeAlphaMode::Auto
-        }
+    fn present_mode(
+        supported: &[wgpu::PresentMode],
+        requested: wgpu::PresentMode,
+    ) -> Option<wgpu::PresentMode> {
+        use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+        // Match wgpu-core's automatic alternatives. An unavailable explicit mode
+        // falls back to FIFO without changing the caller's stored preference.
+        let alternatives: &[_] = match requested {
+            AutoVsync => &[FifoRelaxed, Fifo],
+            AutoNoVsync => &[Immediate, Mailbox, Fifo],
+            _ if supported.contains(&requested) => return Some(requested),
+            _ => &[Fifo],
+        };
+        alternatives
+            .iter()
+            .copied()
+            .find(|mode| supported.contains(mode))
     }
 
-    /// Returns `false` if the adapter doesn't support the surface (anymore), which means the
-    /// device has to be replaced.
+    /// Prefer a mode that keeps alpha for transparent surfaces.
+    fn alpha_mode(
+        supported: &[wgpu::CompositeAlphaMode],
+        transparent: bool,
+    ) -> Option<wgpu::CompositeAlphaMode> {
+        use wgpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+
+        if transparent {
+            if supported.contains(&PreMultiplied) {
+                return Some(PreMultiplied);
+            }
+            if supported.contains(&PostMultiplied) {
+                return Some(PostMultiplied);
+            }
+            log::debug!(
+                "The active wgpu surface does not support premultiplied or postmultiplied alpha."
+            );
+        }
+
+        // Some backends advertise Auto itself; wgpu-core otherwise resolves it
+        // to Opaque or Inherit if available.
+        (supported.contains(&Auto) || supported.contains(&Opaque) || supported.contains(&Inherit))
+            .then_some(Auto)
+    }
+
+    /// Distinguishes incompatible capabilities from a failed configuration attempt.
     #[must_use]
     fn configure_surface(
         surface_state: &SurfaceState,
         render_state: &RenderState,
         config: &SurfaceConfig,
-    ) -> bool {
+    ) -> SurfaceConfigurationStatus {
         profiling::function_scope!();
 
         let SurfaceConfig {
@@ -724,36 +901,57 @@ impl Painter {
                 desired_maximum_frame_latency
             };
 
-        let width = surface_state.width;
-        let height = surface_state.height;
+        if surface_state.width == 0 || surface_state.height == 0 {
+            return SurfaceConfigurationStatus::Unconfigured;
+        }
+        let capabilities = surface_state
+            .surface
+            .get_capabilities(&render_state.adapter);
+        if !SurfaceState::supports_render_target(&capabilities, render_state.target_format) {
+            log::debug!("The surface doesn't support the active renderer's render target.");
+            return SurfaceConfigurationStatus::Incompatible;
+        }
+        let Some(present_mode) = Self::present_mode(&capabilities.present_modes, present_mode)
+        else {
+            log::debug!(
+                "The surface doesn't support the requested presentation mode or its fallbacks."
+            );
+            return SurfaceConfigurationStatus::Incompatible;
+        };
+        let Some(alpha_mode) =
+            Self::alpha_mode(&capabilities.alpha_modes, surface_state.transparent)
+        else {
+            log::debug!("The surface doesn't support a compatible alpha mode.");
+            return SurfaceConfigurationStatus::Incompatible;
+        };
+        let surf_config = wgpu::SurfaceConfiguration {
+            usage: SurfaceState::REQUIRED_USAGE,
+            format: render_state.target_format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: surface_state.width,
+            height: surface_state.height,
+            present_mode,
+            alpha_mode,
+            view_formats: vec![render_state.target_format],
+            desired_maximum_frame_latency: desired_maximum_frame_latency.unwrap_or(2),
+        };
 
-        let Some(default_config) =
+        let configure = || {
             surface_state
                 .surface
-                .get_default_config(&render_state.adapter, width, height)
-        else {
-            // E.g. the adapter is gone.
-            log::warn!("The surface isn't supported by the adapter. egui will make a new device.");
-            return false;
+                .configure(&render_state.device, &surf_config);
         };
-        let mut surf_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: render_state.target_format,
-            present_mode,
-            alpha_mode: surface_state.alpha_mode,
-            view_formats: vec![render_state.target_format],
-            ..default_config
+        #[cfg(not(target_arch = "wasm32"))]
+        let status = validate_surface_configuration(&render_state.device, configure);
+        #[cfg(target_arch = "wasm32")]
+        let status = {
+            configure();
+            SurfaceConfigurationStatus::Configured
         };
-
-        if let Some(desired_maximum_frame_latency) = desired_maximum_frame_latency {
-            surf_config.desired_maximum_frame_latency = desired_maximum_frame_latency;
+        if status == SurfaceConfigurationStatus::Configured {
+            surface_state.commit_topmost_visual();
         }
-
-        surface_state
-            .surface
-            .configure(&render_state.device, &surf_config);
-        surface_state.commit_topmost_visual();
-        true
+        status
     }
 
     /// Drop the existing [`wgpu::Surface`] for `viewport_id` and create a fresh one for the
@@ -768,9 +966,10 @@ impl Painter {
     ) -> Result<(), crate::WgpuError> {
         profiling::function_scope!();
 
-        let Some(old_state) = self.surfaces.remove(&viewport_id) else {
+        let Some(mut old_state) = self.surfaces.remove(&viewport_id) else {
             return Ok(());
         };
+        let mut recreation = core::mem::take(&mut old_state.recreation);
         let SurfaceState {
             width,
             height,
@@ -784,7 +983,14 @@ impl Painter {
         // window.
         drop(old_state);
 
-        let (surface, topmost_visual) = self.create_surface(Arc::clone(window))?;
+        let (surface, topmost_visual) = match self.create_surface(Arc::clone(window)) {
+            Ok(surface) => surface,
+            Err(err) => {
+                self.surface_settings_to_restore
+                    .insert(viewport_id, (transparent, present_with_transaction));
+                return Err(err);
+            }
+        };
         self.install_surface(
             surface,
             topmost_visual,
@@ -794,6 +1000,25 @@ impl Painter {
             resizing,
             transparent,
         );
+        if let Some(state) = self.surfaces.get_mut(&viewport_id)
+            && !state.is_configured()
+            && width > 0
+            && height > 0
+            && !self.loss.lost()
+        {
+            if state.configuration == SurfaceConfigurationStatus::Incompatible
+                && viewport_id == ViewportId::ROOT
+                && matches!(self.config.wgpu_setup, crate::WgpuSetup::CreateNew(_))
+            {
+                // A fresh root surface cannot use the adapter; select one anew.
+                self.loss.mark_lost(self.loss.device_serial());
+            } else {
+                // Keep other viewports on the current device while this surface retries.
+                let at = recreation.defer(Instant::now());
+                state.recreation = recreation;
+                self.schedule_surface_retry(viewport_id, at);
+            }
+        }
         self.set_present_with_transaction(viewport_id, present_with_transaction);
         Ok(())
     }
@@ -804,11 +1029,11 @@ impl Painter {
         &self,
         window: Arc<winit::window::Window>,
     ) -> Result<(wgpu::Surface<'static>, Option<TopmostVisual>), crate::WgpuError> {
+        #[cfg(all(target_os = "windows", feature = "windows-present-above-child-windows"))]
         if let Some((surface, topmost_visual)) = self.create_topmost_surface(&window) {
-            Ok((surface, Some(topmost_visual)))
-        } else {
-            Ok((self.instance.create_surface(window)?, None))
+            return Ok((surface, Some(topmost_visual)));
         }
+        Ok((self.instance.create_surface(window)?, None))
     }
 
     /// Creates a surface of `window` that presents above the child windows of the window, if
@@ -816,35 +1041,37 @@ impl Painter {
     ///
     /// Returns `None` if it doesn't, or if egui can't present that way. Then the caller creates
     /// a normal surface.
+    #[cfg(all(target_os = "windows", feature = "windows-present-above-child-windows"))]
     fn create_topmost_surface(
         &self,
         window: &winit::window::Window,
     ) -> Option<(wgpu::Surface<'static>, TopmostVisual)> {
-        cfg_select! {
-            all(target_os = "windows", feature = "windows-present-above-child-windows") => {
-                if !self.config.present_above_child_windows {
+        if !self.config.present_above_child_windows {
+            return None;
+        }
+        // With `WgpuSetup::CreateNew`, the first surface decides the adapter.
+        let adapter = match (&self.render_state, &self.config.wgpu_setup) {
+            (Some(render_state), _) => Some(&render_state.adapter),
+            (None, crate::WgpuSetup::Existing(existing)) => Some(&existing.adapter),
+            (None, crate::WgpuSetup::CreateNew(_)) => None,
+        };
+        match TopmostVisual::create_surface(&self.instance, adapter, window) {
+            Ok((surface, visual)) => {
+                if let Some(render_state) = &self.render_state
+                    && !SurfaceState::supports_render_target(
+                        &surface.get_capabilities(&render_state.adapter),
+                        render_state.target_format,
+                    )
+                {
                     return None;
                 }
-                // With `WgpuSetup::CreateNew`, the first surface decides the adapter, which then
-                // supports it.
-                let adapter = match (&self.render_state, &self.config.wgpu_setup) {
-                    (Some(render_state), _) => Some(&render_state.adapter),
-                    (None, crate::WgpuSetup::Existing(existing)) => Some(&existing.adapter),
-                    (None, crate::WgpuSetup::CreateNew(_)) => None,
-                };
-                match TopmostVisual::create_surface(&self.instance, adapter, window) {
-                    Ok(surface_and_visual) => Some(surface_and_visual),
-                    Err(err) => {
-                        log::warn!(
-                            "Can't present egui above the child windows of its window, so they \
-                             cover egui: {err}"
-                        );
-                        None
-                    }
-                }
+                Some((surface, visual))
             }
-            _ => {
-                _ = (self, window);
+            Err(err) => {
+                log::warn!(
+                    "Can't present egui above the child windows of its window, so they \
+                     cover egui: {err}"
+                );
                 None
             }
         }
@@ -892,6 +1119,7 @@ impl Painter {
         } else {
             log::warn!("No window - clearing all surfaces");
             self.surfaces.clear();
+            self.acquisition.reset(viewport_id);
         }
         Ok(())
     }
@@ -928,6 +1156,7 @@ impl Painter {
         } else {
             log::warn!("No window - clearing all surfaces");
             self.surfaces.clear();
+            self.acquisition.reset(viewport_id);
         }
         Ok(())
     }
@@ -945,8 +1174,9 @@ impl Painter {
         ) -> Result<wgpu::Surface<'static>, crate::WgpuError>,
     ) -> Result<(), crate::WgpuError> {
         let size = surface_size(window);
+        #[cfg(all(target_os = "windows", feature = "windows-present-above-child-windows"))]
         if let Some((surface, topmost_visual)) = self.create_topmost_surface(window) {
-            // This only fails while picking the adapter, before anything is installed.
+            // This only fails while creating the render state, before anything is installed.
             // So we can try again with a normal surface.
             match self
                 .add_surface(surface, Some(topmost_visual), viewport_id, size)
@@ -1007,14 +1237,6 @@ impl Painter {
         // The child windows below a topmost visual only show through a surface with alpha.
         // `recreate_surface` can get a topmost visual where the old surface had none.
         let transparent = transparent || topmost_visual.is_some();
-        let alpha_mode = {
-            // Panic: We use the same failure mode as `resize_and_generate_depth_texture_view_and_msaa_view`
-            let render_state = self
-                .render_state
-                .as_ref()
-                .expect("install_surface called before render_state initialization");
-            Self::alpha_mode(&surface, render_state, transparent)
-        };
         self.surfaces.insert(
             viewport_id,
             SurfaceState {
@@ -1023,11 +1245,11 @@ impl Painter {
                 transparent,
                 width,
                 height,
-                alpha_mode,
                 resizing,
                 present_with_transaction: false,
+                configuration: SurfaceConfigurationStatus::Unconfigured,
                 needs_reconfigure: false,
-                needs_recreate: false,
+                recreation: SurfaceRecreation::default(),
             },
         );
         let Some(width) = NonZeroU32::new(width) else {
@@ -1073,8 +1295,17 @@ impl Painter {
         surface_state.width = width;
         surface_state.height = height;
 
-        if !Self::configure_surface(surface_state, render_state, &self.config.surface) {
-            self.loss.mark_lost();
+        if surface_state.recreation.retry.is_some() {
+            // The replacement attempt will use the latest dimensions.
+            return;
+        }
+        surface_state.configuration = if self.loss.lost() {
+            SurfaceConfigurationStatus::Unconfigured
+        } else {
+            Self::configure_surface(surface_state, render_state, &self.config.surface)
+        };
+        if !surface_state.is_configured() || self.loss.lost() {
+            surface_state.recreation.needed = true;
             return;
         }
 
@@ -1159,9 +1390,12 @@ impl Painter {
 
         #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
         if let Some(render_state) = &self.render_state
-            && !Self::configure_surface(state, render_state, &self.config.surface)
+            && state.is_configured()
+            && !self.loss.lost()
         {
-            self.loss.mark_lost();
+            state.configuration =
+                Self::configure_surface(state, render_state, &self.config.surface);
+            state.recreation.needed |= !state.is_configured();
         }
     }
 
@@ -1239,20 +1473,7 @@ impl Painter {
             return vsync_sec;
         }
 
-        // If the previous frame produced `CurrentSurfaceTexture::Lost`, the action match
-        // below set `needs_recreate`. Recreate the surface now, before re-borrowing
-        // `self.render_state` / `self.surfaces` for the rest of the paint.
-        if self
-            .surfaces
-            .get(&viewport_id)
-            .is_some_and(|s| s.needs_recreate)
-            && let Err(err) = self.recreate_surface(viewport_id, window)
-        {
-            log::error!("Failed to recreate surface for {viewport_id:?}: {err}");
-            return vsync_sec;
-        }
-
-        let Some(render_state) = self.render_state.as_mut() else {
+        let Some(render_state) = &self.render_state else {
             return vsync_sec;
         };
 
@@ -1262,19 +1483,55 @@ impl Painter {
         if let Err(err) = render_state.device.poll(wgpu::PollType::Poll) {
             log::debug!("Polling the wgpu device failed: {err}");
         }
-        if self.loss.lost.load(Ordering::Acquire) {
-            self.notice_device_loss();
+        if self.notice_device_loss() {
             return vsync_sec;
         }
+
+        // `Lost` or an incompatible surface configuration can be local to this window.
+        if self
+            .surfaces
+            .get(&viewport_id)
+            .is_some_and(|s| s.recreation.is_due(Instant::now()))
+            && let Err(err) = self.recreate_surface(viewport_id, window)
+        {
+            log::error!("Failed to recreate surface for {viewport_id:?}: {err}");
+            // The next set_window can attach a new surface. An idle window
+            // needs an explicit redraw for that to happen.
+            self.schedule_surface_retry(viewport_id, Instant::now() + recovery_backoff(1));
+        }
+        if self.notice_device_loss() {
+            return vsync_sec;
+        }
+        let Some(render_state) = &self.render_state else {
+            return vsync_sec;
+        };
 
         let mut render_queue_guard = RendererQueueGuard {
             queue: &render_state.queue,
             commands_submitted: false,
         };
 
+        // Texture deltas belong to the shared renderer. A child with no usable
+        // surface can still be the viewport that receives a managed texture upload.
+        let mut renderer = render_state.renderer.write();
+        #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
+        for (id, image_deltas) in textures_delta.set.drain() {
+            for image_delta in image_deltas {
+                renderer.update_texture(
+                    &render_state.device,
+                    &render_state.queue,
+                    id,
+                    &image_delta,
+                );
+            }
+        }
+
         let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
             return vsync_sec;
         };
+        if !surface_state.is_configured() {
+            return vsync_sec;
+        }
 
         let mut encoder =
             render_state
@@ -1289,45 +1546,30 @@ impl Painter {
             pixels_per_point,
         };
 
-        let user_cmd_bufs = {
-            let mut renderer = render_state.renderer.write();
-            #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
-            for (id, image_deltas) in textures_delta.set.drain() {
-                for image_delta in image_deltas {
-                    renderer.update_texture(
-                        &render_state.device,
-                        &render_state.queue,
-                        id,
-                        &image_delta,
-                    );
-                }
-            }
-
-            let user_cmd_bufs = renderer.update_buffers(
-                &render_state.device,
-                &render_state.queue,
-                &mut encoder,
-                clipped_primitives,
-                &screen_descriptor,
-            );
-            if renderer.upload_failed() {
-                // The device is lost: skip the frame. `Self::recover` replaces the device,
-                // and the textures are uploaded again.
-                drop(renderer);
-                drop(render_queue_guard);
-                self.loss.mark_lost();
-                self.notice_device_loss();
-                return vsync_sec;
-            }
-            user_cmd_bufs
-        };
+        let user_cmd_bufs = renderer.update_buffers(
+            &render_state.device,
+            &render_state.queue,
+            &mut encoder,
+            clipped_primitives,
+            &screen_descriptor,
+        );
+        let upload_failed = renderer.upload_failed();
+        drop(renderer);
+        if upload_failed {
+            // `Self::recover` replaces the device and uploads the textures again.
+            drop(render_queue_guard);
+            self.loss.mark_lost(self.loss.device_serial());
+            self.notice_device_loss();
+            return vsync_sec;
+        }
 
         if surface_state.needs_reconfigure {
             surface_state.needs_reconfigure = false;
-            if !Self::configure_surface(surface_state, render_state, &self.config.surface) {
-                drop(render_queue_guard);
-                self.loss.mark_lost();
-                self.notice_device_loss();
+            surface_state.configuration =
+                Self::configure_surface(surface_state, render_state, &self.config.surface);
+            if !surface_state.is_configured() {
+                surface_state.recreation.needed = true;
+                self.context.request_repaint_of(viewport_id);
                 return vsync_sec;
             }
         }
@@ -1341,49 +1583,52 @@ impl Painter {
             output_frame
         };
 
-        if matches!(output_frame, wgpu::CurrentSurfaceTexture::Validation) {
-            self.validation_failures += 1;
-        } else {
-            self.validation_failures = 0;
-        }
-
         // `None` when there is no frame to present to. A capture is rendered to its own
         // texture and copied back to the cpu, so it is served even then — that is how a hidden
         // window, which the compositor gives no surface texture, is screenshotted at all.
         let output_frame = match output_frame {
-            wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
+            wgpu::CurrentSurfaceTexture::Success(frame) => {
+                self.acquisition.reset(viewport_id);
+                Some(frame)
+            }
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                self.acquisition.reset(viewport_id);
                 surface_state.needs_reconfigure = true;
                 Some(frame)
             }
             other => {
-                // A lost device fails to acquire with `Validation`. That is not the surface's
-                // fault, so recover the device instead of asking `on_surface_status`.
-                if self.loss.lost.load(Ordering::Acquire)
-                    || MAX_VALIDATION_FAILURES <= self.validation_failures
-                {
-                    if !self.loss.lost.load(Ordering::Acquire) {
-                        log::warn!(
-                            "Failed to acquire {} frames in a row with {other:?}. egui will make a new device.",
-                            self.validation_failures
-                        );
-                    }
-                    self.validation_failures = 0;
+                // A single validation status does not identify a lost device.
+                if self.loss.lost() {
                     drop(render_queue_guard);
-                    self.loss.mark_lost();
                     self.notice_device_loss();
                     return vsync_sec;
                 }
-                match (*self.config.on_surface_status)(&other) {
+                let Some(action) =
+                    self.acquisition
+                        .surface_error_action(viewport_id, &other, &self.config)
+                else {
+                    self.loss.mark_lost(self.loss.device_serial());
+                    drop(render_queue_guard);
+                    self.notice_device_loss();
+                    return vsync_sec;
+                };
+                if matches!(other, wgpu::CurrentSurfaceTexture::Validation)
+                    && matches!(self.config.wgpu_setup, crate::WgpuSetup::CreateNew(_))
+                {
+                    self.context.request_repaint_of(viewport_id);
+                }
+                match action {
                     SurfaceErrorAction::Reconfigure => {
-                        if !Self::configure_surface(
+                        surface_state.configuration = Self::configure_surface(
                             surface_state,
                             render_state,
                             &self.config.surface,
-                        ) {
-                            self.loss.mark_lost();
-                        }
+                        );
+                        surface_state.recreation.needed = !surface_state.is_configured();
                         self.context.request_repaint_of(viewport_id);
+                        if !surface_state.is_configured() {
+                            return vsync_sec;
+                        }
                     }
                     SurfaceErrorAction::RecreateSurface => {
                         // Because of ownership, I could not find an easy way to do a full recovery here,
@@ -1391,7 +1636,7 @@ impl Painter {
                         // For now, we defer the recreation to the beginning of the next frame (which
                         // we ensure to arrive via `request_repaint_of`). A cleaner solution would be
                         // to untangle the ownership of `RenderState`.
-                        surface_state.needs_recreate = true;
+                        surface_state.recreation.needed = true;
                         self.context.request_repaint_of(viewport_id);
                     }
                     SurfaceErrorAction::SkipFrame => {}
@@ -1602,6 +1847,9 @@ impl Painter {
     pub fn gc_viewports(&mut self, active_viewports: &ViewportIdSet) {
         self.surface_settings_to_restore
             .retain(|id, _| active_viewports.contains(id));
+        self.acquisition
+            .validation_failures
+            .retain(|id, _| active_viewports.contains(id));
         self.surfaces.retain(|id, _| active_viewports.contains(id));
         self.depth_texture_view
             .retain(|id, _| active_viewports.contains(id));
@@ -1614,7 +1862,7 @@ impl Painter {
     /// Losing the device after this, e.g. because it is destroyed, is not treated as a loss.
     #[expect(clippy::needless_pass_by_ref_mut)] // Keep the signature.
     pub fn destroy(&mut self) {
-        self.loss.shutting_down.store(true, Ordering::Release);
+        self.loss.shut_down();
     }
 }
 
@@ -1636,6 +1884,192 @@ pub fn surface_size(window: &winit::window::Window) -> winit::dpi::PhysicalSize<
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[expect(clippy::print_stderr)] // Explain the skip on hosts without a GPU adapter.
+    fn native_surface_validation_scope_catches_wgpu_validation() {
+        let config = WgpuConfiguration::default();
+        let instance = pollster::block_on(config.wgpu_setup.new_instance());
+        let render_state = match pollster::block_on(RenderState::create(
+            &config,
+            &instance,
+            None,
+            RendererOptions::PREDICTABLE,
+        )) {
+            Ok(render_state) => render_state,
+            Err(err) => {
+                eprintln!("Skipping: no wgpu device: {err}");
+                return;
+            }
+        };
+        let loss = Arc::new(LossState::default());
+        let device = &render_state.device;
+        watch_device(&loss, device, None);
+
+        // A zero-width texture uses the same native wgpu error sink as surface configuration.
+        // This exercises delivery without requiring a main-thread window or a driver failure.
+        let create_texture = |width| {
+            drop(device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("surface validation scope test"),
+                size: wgpu::Extent3d {
+                    width,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            }));
+        };
+        assert!(matches!(
+            validate_surface_configuration(device, || create_texture(0)),
+            SurfaceConfigurationStatus::ValidationFailed
+        ));
+        assert!(matches!(
+            validate_surface_configuration(device, || create_texture(1)),
+            SurfaceConfigurationStatus::Configured
+        ));
+        assert!(!loss.lost());
+    }
+
+    #[test]
+    fn successful_root_acquires_do_not_reset_a_childs_validation_failures() {
+        let mut acquisition = Acquisition::default();
+        let config = WgpuConfiguration::default();
+        let root = ViewportId::ROOT;
+        let child = ViewportId::from_hash_of("child");
+        let validation = wgpu::CurrentSurfaceTexture::Validation;
+        for _ in 0..2 {
+            assert!(
+                acquisition
+                    .surface_error_action(child, &validation, &config)
+                    .is_some()
+            );
+            acquisition.reset(root);
+        }
+        assert!(
+            acquisition
+                .surface_error_action(child, &validation, &config)
+                .is_none()
+        );
+        acquisition.reset(child);
+        assert!(
+            acquisition
+                .surface_error_action(child, &validation, &config)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn third_validation_requests_device_recovery_after_two_surface_replacements() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let config = WgpuConfiguration {
+            on_surface_status: Arc::new(move |status| {
+                assert!(matches!(status, wgpu::CurrentSurfaceTexture::Validation));
+                handler_calls.fetch_add(1, Ordering::Relaxed);
+                SurfaceErrorAction::RecreateSurface
+            }),
+            ..Default::default()
+        };
+        let mut acquisition = Acquisition::default();
+        let child = ViewportId::from_hash_of("child");
+        let validation = wgpu::CurrentSurfaceTexture::Validation;
+        for _ in 0..2 {
+            let action = acquisition.surface_error_action(child, &validation, &config);
+            assert!(matches!(action, Some(SurfaceErrorAction::RecreateSurface)));
+            // A fresh surface starts with no recreation pending. The acquisition
+            // history belongs to the viewport on this device, so it is not reset.
+            let replacement = SurfaceRecreation::default();
+            assert!(!replacement.is_due(Instant::now()));
+        }
+        assert!(
+            acquisition
+                .surface_error_action(child, &validation, &config)
+                .is_none()
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn unconfigured_surface_rechecks_capabilities_only_when_backoff_expires() {
+        let mut recreation = SurfaceRecreation {
+            needed: true,
+            ..Default::default()
+        };
+        let mut now = Instant::now();
+        for millis in [250, 500, 1000, 2000, 5000, 5000] {
+            assert!(recreation.is_due(now));
+            let at = recreation.defer(now);
+            assert_eq!(at - now, Duration::from_millis(millis));
+            assert!(!recreation.is_due(now));
+            assert!(!recreation.is_due(at.checked_sub(Duration::from_millis(1)).unwrap()));
+            assert!(recreation.is_due(at));
+            now = at;
+        }
+        // A successfully configured replacement drops the old retry state.
+        assert!(!SurfaceRecreation::default().is_due(now));
+    }
+
+    #[test]
+    fn a_surface_can_be_incompatible_with_the_shared_render_format() {
+        let mut capabilities = wgpu::SurfaceCapabilities::default();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        assert!(!SurfaceState::supports_render_target(&capabilities, format));
+        capabilities.present_modes.push(wgpu::PresentMode::Fifo);
+        capabilities.formats.push(wgpu::TextureFormat::Bgra8Unorm);
+        assert!(!SurfaceState::supports_render_target(&capabilities, format));
+        capabilities.formats.push(format);
+        assert!(SurfaceState::supports_render_target(&capabilities, format));
+        capabilities.usages = wgpu::TextureUsages::COPY_DST;
+        assert!(!SurfaceState::supports_render_target(&capabilities, format));
+    }
+
+    #[test]
+    fn explicit_present_mode_uses_fifo_only_when_unavailable() {
+        use wgpu::PresentMode::{Fifo, Immediate, Mailbox};
+
+        assert_eq!(
+            Painter::present_mode(&[Fifo, Mailbox], Mailbox),
+            Some(Mailbox)
+        );
+        assert_eq!(Painter::present_mode(&[Fifo], Mailbox), Some(Fifo));
+        assert_eq!(Painter::present_mode(&[Immediate], Mailbox), None);
+    }
+
+    #[test]
+    fn automatic_present_modes_follow_wgpu_preference_order() {
+        use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+        let modes = [Fifo, FifoRelaxed, Mailbox, Immediate];
+        assert_eq!(Painter::present_mode(&modes, AutoVsync), Some(FifoRelaxed));
+        assert_eq!(Painter::present_mode(&modes, AutoNoVsync), Some(Immediate));
+        assert_eq!(
+            Painter::present_mode(&modes[..3], AutoNoVsync),
+            Some(Mailbox)
+        );
+        assert_eq!(Painter::present_mode(&modes[..2], AutoNoVsync), Some(Fifo));
+        assert_eq!(Painter::present_mode(&[Fifo], AutoVsync), Some(Fifo));
+        assert_eq!(Painter::present_mode(&[], AutoVsync), None);
+    }
+
+    #[test]
+    fn alpha_mode_is_selected_from_current_capabilities() {
+        use wgpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+
+        let modes = [Opaque, PostMultiplied, PreMultiplied];
+        assert_eq!(Painter::alpha_mode(&modes, true), Some(PreMultiplied));
+        assert_eq!(Painter::alpha_mode(&modes[..2], true), Some(PostMultiplied));
+        assert_eq!(Painter::alpha_mode(&[Opaque], true), Some(Auto));
+        assert_eq!(Painter::alpha_mode(&modes, false), Some(Auto));
+        assert_eq!(Painter::alpha_mode(&[Inherit], false), Some(Auto));
+        assert_eq!(Painter::alpha_mode(&[Auto], false), Some(Auto));
+        assert_eq!(Painter::alpha_mode(&[], false), None);
+    }
+
     #[test]
     fn recovery_backoff_grows_to_five_seconds_and_stays_there() {
         let delays: Vec<Duration> = (0..8).map(recovery_backoff).collect();
@@ -1648,17 +2082,27 @@ mod tests {
     #[test]
     fn callbacks_of_a_replaced_device_are_ignored() {
         let loss = LossState::default();
-        assert!(loss.is_current(0));
-        loss.device_serial.fetch_add(1, Ordering::AcqRel);
-        assert!(!loss.is_current(0));
-        assert!(loss.is_current(1));
+        let retired = loss.device_serial();
+        assert!(loss.mark_lost(retired));
+        assert!(loss.lost());
+        loss.replace_device();
+        let current = loss.device_serial();
+        assert_ne!(retired, current);
+        assert!(
+            !loss.mark_lost(retired),
+            "a late callback cannot mark the new device lost"
+        );
+        assert!(!loss.lost());
+        assert!(loss.mark_lost(current));
+        assert!(!loss.mark_lost(current), "wake once per loss");
+        assert!(loss.lost());
     }
 
     #[test]
     fn a_device_destroyed_at_shutdown_is_not_a_loss() {
         let loss = LossState::default();
-        loss.shutting_down.store(true, Ordering::Release);
-        loss.mark_lost();
-        assert!(!loss.lost.load(Ordering::Acquire));
+        loss.shut_down();
+        assert!(!loss.mark_lost(loss.device_serial()));
+        assert!(!loss.lost());
     }
 }
