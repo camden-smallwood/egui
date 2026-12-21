@@ -382,3 +382,162 @@ fn native_texture_ids_are_not_reused_and_can_be_registered_again() {
     );
     assert!(renderer.texture(&old_id).is_some());
 }
+
+#[test]
+fn managed_textures_replay_on_a_device_with_a_smaller_texture_limit() {
+    let Some(first) = new_render_state() else {
+        return;
+    };
+    let first_lost = watch(&first.device);
+    let max_side = SIZE[0];
+    let original_size = [2 * max_side as usize, 128];
+    assert!(first.device.limits().max_texture_dimension_2d >= original_size[0] as u32);
+
+    let ctx = egui::Context::default();
+    let manager = ctx.tex_manager();
+    // This test draws its own meshes, so it does not need the empty font atlas placeholder.
+    manager.write().take_delta().clear();
+    manager.write().set_retain_images(true);
+    let mut original = ColorImage::filled(original_size, Color32::RED);
+    for row in original.pixels_mut().chunks_exact_mut(original_size[0]) {
+        row[max_side as usize..].fill(Color32::GREEN);
+    }
+    let mut image = ctx.load_texture("oversized on recovery", original, TextureOptions::NEAREST);
+    let mut control = ctx.load_texture(
+        "fits the replacement device",
+        ColorImage::filled([max_side as usize, 1], Color32::WHITE),
+        TextureOptions::NEAREST,
+    );
+
+    let quad = |id, y| {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, y), egui::vec2(max_side as f32, 64.0));
+        let mut mesh = egui::Mesh::with_texture(id);
+        mesh.add_rect_with_uv(
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        ClippedPrimitive {
+            clip_rect: rect,
+            primitive: egui::epaint::Primitive::Mesh(mesh),
+        }
+    };
+    let primitives = [quad(image.id(), 0.0), quad(control.id(), 64.0)];
+    let draw = |state| {
+        let mut delta = manager.write().take_delta();
+        paint(state, &primitives, &mut delta, true).unwrap()
+    };
+    let texture_size = |state: &RenderState, id| {
+        let renderer = state.renderer.read();
+        let texture = renderer.texture(&id).unwrap().texture.as_ref().unwrap();
+        [texture.width(), texture.height()]
+    };
+    let assert_pixel = |pixels: &[u8], x, y, color: Color32| {
+        let offset = 4 * (y * SIZE[0] as usize + x);
+        assert_eq!(&pixels[offset..offset + 4], &color.to_array(), "at {x},{y}");
+    };
+    let before = draw(&first);
+    assert_eq!(
+        texture_size(&first, image.id()),
+        original_size.map(|n| n as u32)
+    );
+    assert_pixel(&before, 64, 16, Color32::RED);
+    assert_pixel(&before, 192, 16, Color32::GREEN);
+    assert_pixel(&before, 192, 96, Color32::WHITE);
+
+    destroy(&first, &first_lost);
+    let (device, queue) =
+        pollster::block_on(first.adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_texture_dimension_2d: max_side,
+                ..first.device.limits()
+            },
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(device.limits().max_texture_dimension_2d, max_side);
+    let lost = watch(&device);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let second = RenderState {
+        renderer: Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+            &device,
+            FORMAT,
+            RendererOptions::PREDICTABLE,
+        ))),
+        device,
+        queue,
+        ..first.clone()
+    };
+
+    // The retained image has not changed yet. Replay it before the app sends a new full image.
+    assert_eq!(ctx.reupload_all_textures(), 2);
+    let recovered = draw(&second);
+    assert!(recovered == before, "Replay changed the rendered picture");
+    assert_eq!(texture_size(&second, image.id()), [max_side, 64]);
+    assert_eq!(texture_size(&second, control.id()), [max_side, 1]);
+    assert_eq!(image.resolution(), original_size);
+
+    // The patch starts beyond the GPU width, on odd coordinates in the CPU image.
+    // Its projection on the GPU must update only [129..192, 2..33).
+    image.set_partial(
+        [257, 3],
+        ColorImage::filled([126, 62], Color32::BLUE),
+        TextureOptions::NEAREST,
+    );
+    control.set_partial(
+        [128, 0],
+        ColorImage::filled([128, 1], Color32::YELLOW),
+        TextureOptions::NEAREST,
+    );
+    let patched = draw(&second);
+    assert_pixel(&patched, 128, 2, Color32::GREEN);
+    assert_pixel(&patched, 129, 1, Color32::GREEN);
+    assert_pixel(&patched, 129, 2, Color32::BLUE);
+    assert_pixel(&patched, 191, 32, Color32::BLUE);
+    assert_pixel(&patched, 192, 32, Color32::GREEN);
+    assert_pixel(&patched, 191, 33, Color32::GREEN);
+    assert_pixel(&patched, 64, 96, Color32::WHITE);
+    assert_pixel(&patched, 192, 96, Color32::YELLOW);
+
+    // No GPU texel samples this single CPU texel. Keep it in the CPU copy for later replay.
+    image.set_partial(
+        [257, 3],
+        ColorImage::filled([1, 1], Color32::WHITE),
+        TextureOptions::NEAREST,
+    );
+    assert!(
+        draw(&second) == patched,
+        "An unsampled patch changed the picture"
+    );
+    {
+        let manager = manager.read();
+        let egui::ImageData::Color(retained) = manager.retained_image(image.id()).unwrap();
+        assert_eq!(retained.resolution(), original_size);
+        assert_eq!(retained[(257, 3)], Color32::WHITE);
+    }
+    assert_eq!(ctx.reupload_all_textures(), 2);
+    assert!(
+        draw(&second) == patched,
+        "Replay disagrees with partial uploads"
+    );
+
+    image.set(
+        ColorImage::filled([8, 8], Color32::WHITE),
+        TextureOptions::NEAREST,
+    );
+    let replaced = draw(&second);
+    assert_eq!(texture_size(&second, image.id()), [8, 8]);
+    assert_pixel(&replaced, 192, 32, Color32::WHITE);
+    image.set_partial(
+        [4, 0],
+        ColorImage::filled([4, 8], Color32::YELLOW),
+        TextureOptions::NEAREST,
+    );
+    let exact = draw(&second);
+    assert_pixel(&exact, 64, 32, Color32::WHITE);
+    assert_pixel(&exact, 192, 32, Color32::YELLOW);
+
+    let validation_error = pollster::block_on(validation.pop());
+    assert!(validation_error.is_none(), "{validation_error:?}");
+    assert!(!lost.load(Ordering::Acquire));
+}

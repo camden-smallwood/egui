@@ -268,6 +268,8 @@ pub struct Renderer {
     /// sampler). The texture may be None if the `TextureId` is just a handle to a user-provided
     /// sampler.
     textures: HashMap<epaint::TextureId, Texture>,
+    /// Original resolutions of textures that had to be downscaled on this device.
+    downscaled_texture_resolutions: HashMap<epaint::TextureId, [usize; 2]>,
     next_user_texture_id: u64,
     samplers: HashMap<epaint::textures::TextureOptions, wgpu::Sampler>,
 
@@ -555,6 +557,7 @@ impl Renderer {
             texture_flag_buffers_written: false,
             upload_failed: false,
             textures: HashMap::default(),
+            downscaled_texture_resolutions: HashMap::default(),
             next_user_texture_id: 0,
             samplers: HashMap::default(),
             options,
@@ -726,6 +729,12 @@ impl Renderer {
     /// A partial update of a texture this renderer doesn't have is logged and skipped.
     /// That happens to a new renderer that replaces one on a lost device, until the whole
     /// textures are uploaded again (see `egui::Context::reupload_all_textures`).
+    ///
+    /// When a full image exceeds the device's texture size limit, the renderer uploads a smaller
+    /// nearest-neighbor copy with approximately the same aspect ratio. This does not change the
+    /// original CPU image or its texture ID. Subsequent partial updates still use original image
+    /// coordinates and replace only the GPU texels that sample from the patch. A full image that
+    /// fits the device restores exact-size uploads.
     pub fn update_texture(
         &mut self,
         device: &wgpu::Device,
@@ -737,50 +746,73 @@ impl Renderer {
 
         self.write_texture_flag_buffers(queue);
 
-        if image_delta.pos.is_some() && !self.textures.contains_key(&id) {
-            log::warn!(
-                "Skipping a partial update of texture {id:?}, which this renderer doesn't have."
-            );
-            return;
-        }
+        let epaint::ImageData::Color(image) = &image_delta.image;
+        let image_size = image.resolution();
+        let image_pos = image_delta.pos.unwrap_or([0, 0]);
+        let (source_size, gpu_size) = if image_delta.pos.is_some() {
+            let Some(texture) = self.textures.get(&id).and_then(|t| t.texture.as_ref()) else {
+                log::warn!("Skipping a partial update of texture {id:?}, which has no egui image.");
+                return;
+            };
+            let gpu_size = [texture.width() as usize, texture.height() as usize];
+            let source_size = *self
+                .downscaled_texture_resolutions
+                .get(&id)
+                .unwrap_or(&gpu_size);
+            if (0..2).any(|axis| {
+                image_pos[axis] > source_size[axis]
+                    || image_size[axis] > source_size[axis] - image_pos[axis]
+            }) {
+                log::warn!("Skipping a partial update outside texture {id:?}.");
+                return;
+            }
+            (source_size, gpu_size)
+        } else {
+            let max_side = device.limits().max_texture_dimension_2d as usize;
+            if max_side == 0
+                || image_size.contains(&0)
+                || image_size.iter().any(|&n| n > u32::MAX as usize)
+            {
+                log::warn!("Skipping texture {id:?} with resolution {image_size:?}.");
+                self.textures.remove(&id);
+                self.downscaled_texture_resolutions.remove(&id);
+                return;
+            }
+            let gpu_size = texture_resolution_for_device(image_size, max_side);
+            if gpu_size == image_size {
+                self.downscaled_texture_resolutions.remove(&id);
+            } else {
+                log::debug!("Downscaling texture {id:?} from {image_size:?} to {gpu_size:?}.");
+                self.downscaled_texture_resolutions.insert(id, image_size);
+            }
+            (image_size, gpu_size)
+        };
 
-        let width = image_delta.image.width() as u32;
-        let height = image_delta.image.height() as u32;
-
+        let sampled_pixels;
+        let (upload_pos, upload_size, pixels) = if source_size == gpu_size {
+            (image_pos, image_size, image.pixels())
+        } else {
+            let (pos, size, pixels) = sample_texture_patch(image, image_pos, source_size, gpu_size);
+            sampled_pixels = pixels;
+            (pos, size, sampled_pixels.as_slice())
+        };
+        let [width, height] = upload_size.map(|n| n as u32);
         let size = wgpu::Extent3d {
             width,
             height,
             depth_or_array_layers: 1,
         };
-
-        let data_bytes: &[u8] = match &image_delta.image {
-            epaint::ImageData::Color(image) => bytemuck::cast_slice(image.pixels()),
-        };
-
-        let queue_write_data_to_texture = |texture, origin| {
-            profiling::scope!("write_texture");
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture,
-                    mip_level: 0,
-                    origin,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                data_bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4 * width),
-                    rows_per_image: Some(height),
-                },
-                size,
-            );
+        let origin = wgpu::Origin3d {
+            x: upload_pos[0] as u32,
+            y: upload_pos[1] as u32,
+            z: 0,
         };
 
         // Use same label for all resources associated with this texture id (no point in retyping the type)
         let label_str = format!("egui_texid_{id:?}");
         let label = Some(label_str.as_str());
 
-        let (texture, origin, bind_group) = if let Some(pos) = image_delta.pos {
+        let (texture, bind_group) = if image_delta.pos.is_some() {
             // update the existing texture
             let Texture {
                 texture,
@@ -789,15 +821,8 @@ impl Renderer {
             } = self.textures.remove(&id).expect("Checked above");
             let texture = texture.expect("Tried to update user texture.");
             let options = options.expect("Tried to update user texture.");
-            let origin = wgpu::Origin3d {
-                x: pos[0] as u32,
-                y: pos[1] as u32,
-                z: 0,
-            };
-
             (
                 texture,
-                origin,
                 // If the TextureOptions are the same as the previous ones, we can reuse the bind group. Otherwise we
                 // have to recreate it.
                 if image_delta.options == options {
@@ -821,8 +846,7 @@ impl Renderer {
                     view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
                 })
             };
-            let origin = wgpu::Origin3d::ZERO;
-            (texture, origin, None)
+            (texture, None)
         };
 
         let bind_group = bind_group.unwrap_or_else(|| {
@@ -856,16 +880,31 @@ impl Renderer {
             })
         });
 
-        queue_write_data_to_texture(&texture, origin);
-
-        // A full update must (re)create the texture at exactly the delta's size,
-        // or glyph UVs (normalized by the CPU atlas size) will sample the wrong rows.
-        debug_assert!(
-            image_delta.pos.is_some() || [texture.width(), texture.height()] == [width, height],
-            "egui texture {id:?}: GPU texture is {}x{} but full delta is {width}x{height}",
-            texture.width(),
-            texture.height(),
+        // Keep the texture dimensions in sync with the source image's
+        // coordinate mapping, including subsequent partial atlas updates.
+        debug_assert_eq!(
+            [texture.width() as usize, texture.height() as usize],
+            gpu_size,
+            "egui texture {id:?}: unexpected GPU size for {source_size:?}",
         );
+        if width != 0 && height != 0 {
+            profiling::scope!("write_texture");
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(pixels),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * width),
+                    rows_per_image: Some(height),
+                },
+                size,
+            );
+        }
 
         self.textures.insert(
             id,
@@ -878,6 +917,7 @@ impl Renderer {
     }
 
     pub fn free_texture(&mut self, id: &epaint::TextureId) {
+        self.downscaled_texture_resolutions.remove(id);
         if let Some(texture) = self.textures.remove(id).and_then(|t| t.texture) {
             texture.destroy();
         }
@@ -1308,6 +1348,58 @@ const WRAP_MODE_MIRRORED_REPEAT: u32 = 2;
 
 /// Number of distinct values [`texture_flags`] can return.
 const NUM_TEXTURE_FLAGS: usize = 6;
+
+fn texture_resolution_for_device(image_size: [usize; 2], max_side: usize) -> [usize; 2] {
+    let longest_side = image_size[0].max(image_size[1]);
+    if longest_side <= max_side {
+        return image_size;
+    }
+
+    // Bound the temporary pixel buffer for fallback images to 16 MiB, even if the replacement
+    // device still supports very large textures.
+    const MAX_FALLBACK_PIXELS: u64 = 4 * 1024 * 1024;
+    let mut side = max_side as u64;
+    loop {
+        let size = image_size.map(|n| (n as u64 * side / longest_side as u64).max(1));
+        if size[0] * size[1] <= MAX_FALLBACK_PIXELS {
+            return size.map(|n| n as usize);
+        }
+        side /= 2;
+    }
+}
+
+fn sample_texture_patch(
+    image: &epaint::ColorImage,
+    image_pos: [usize; 2],
+    source_size: [usize; 2],
+    gpu_size: [usize; 2],
+) -> ([usize; 2], [usize; 2], Vec<epaint::Color32>) {
+    // A GPU texel at index g samples floor(g * source_size / gpu_size), including
+    // texel (0, 0) of the font atlas (egui's white texel). Invert that mapping to
+    // find the exact half-open range affected by the patch on each axis.
+    let gpu_index = |source_index: usize, axis: usize| {
+        (source_index as u64 * gpu_size[axis] as u64).div_ceil(source_size[axis] as u64) as usize
+    };
+    let start = [gpu_index(image_pos[0], 0), gpu_index(image_pos[1], 1)];
+    let end = [
+        gpu_index(image_pos[0] + image.width(), 0),
+        gpu_index(image_pos[1] + image.height(), 1),
+    ];
+    let size = [end[0] - start[0], end[1] - start[1]];
+    if size.contains(&0) {
+        return (start, size, Vec::new());
+    }
+    let source_index = |gpu_index: usize, axis: usize| {
+        (gpu_index as u64 * source_size[axis] as u64 / gpu_size[axis] as u64) as usize
+            - image_pos[axis]
+    };
+    let mut pixels = Vec::with_capacity(size[0] * size[1]);
+    for y in start[1]..end[1] {
+        let row_offset = source_index(y, 1) * image.width();
+        pixels.extend((start[0]..end[0]).map(|x| image.pixels()[row_offset + source_index(x, 0)]));
+    }
+    (start, size, pixels)
+}
 
 fn wrap_mode_flag(wrap_mode: epaint::textures::TextureWrapMode) -> u32 {
     match wrap_mode {
