@@ -102,6 +102,11 @@ pub enum UserEvent {
     AccessKitActionRequest(accesskit_winit::Event),
 }
 
+/// A native wgpu repaint is independent of egui's pass counter.
+/// Use the existing public event so embedders can still match it exhaustively.
+#[cfg(feature = "wgpu_no_default_features")]
+pub(super) const WGPU_REPAINT_PASS_NR: u64 = u64::MAX;
+
 #[cfg(feature = "accesskit")]
 impl From<accesskit_winit::Event> for UserEvent {
     fn from(inner: accesskit_winit::Event) -> Self {

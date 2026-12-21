@@ -1006,14 +1006,14 @@ impl Frame {
     ///
     /// Can be used to manage GPU resources for custom rendering with WGPU using [`egui::PaintCallback`]s.
     ///
-    /// On native, eframe replaces a lost GPU device with a new one, and this then returns the
-    /// new render state. See [`Self::wgpu_generation`].
+    /// On native, returns `None` while recovery is pending, then the new render state.
+    /// See [`Self::wgpu_generation`].
     #[cfg(feature = "wgpu_no_default_features")]
     pub fn wgpu_render_state(&self) -> Option<&egui_wgpu::RenderState> {
         self.wgpu_render_state.as_ref()
     }
 
-    /// How many times eframe replaced a lost GPU device with a new one.
+    /// How many replacement GPU devices eframe has made available to the app.
     ///
     /// A GPU device can be lost, e.g. after the computer sleeps, or when the driver resets.
     /// On native, eframe then makes a new device, a new [`egui_wgpu::RenderState`] and a new

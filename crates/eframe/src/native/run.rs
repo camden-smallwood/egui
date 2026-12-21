@@ -89,6 +89,10 @@ fn with_event_loop<R>(
 struct WinitAppWrapper<T: WinitApp> {
     windows_next_repaint_times: HashMap<WindowId, Instant>,
 
+    /// An earlier UI repaint must not consume a wgpu surface retry.
+    #[cfg(feature = "wgpu_no_default_features")]
+    wgpu_repaint_times: Vec<(WindowId, Instant)>,
+
     /// Windows we asked to redraw, and when to give up waiting for their `RedrawRequested`.
     windows_redraw_deadlines: HashMap<WindowId, Instant>,
 
@@ -105,6 +109,8 @@ impl<T: WinitApp> WinitAppWrapper<T> {
     fn new(winit_app: T, run_and_return: bool, dispatch_timers_before_paint: bool) -> Self {
         Self {
             windows_next_repaint_times: HashMap::default(),
+            #[cfg(feature = "wgpu_no_default_features")]
+            wgpu_repaint_times: Vec::new(),
             windows_redraw_deadlines: HashMap::default(),
             winit_app,
             return_result: Ok(()),
@@ -210,6 +216,15 @@ impl<T: WinitApp> WinitAppWrapper<T> {
     fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
 
+        #[cfg(feature = "wgpu_no_default_features")]
+        self.wgpu_repaint_times.retain(|&(window_id, when)| {
+            if when > now {
+                return true;
+            }
+            self.windows_next_repaint_times.insert(window_id, now);
+            false
+        });
+
         let mut invisible_window_ids = Vec::new();
 
         self.windows_next_repaint_times
@@ -280,7 +295,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             // `handle_event_result` re-enters `check_redraw_requests`, which may already
             // have handled this window, so only run it if the deadline is still there:
             if self.windows_redraw_deadlines.remove(&window_id).is_some() {
-                log::trace!("RedrawRequested is overdue for {window_id:?}: running logic only");
+                log::trace!("RedrawRequested is overdue for {window_id:?}: running fallback pass");
                 let event_result =
                     self.winit_app
                         .run_ui_and_paint(event_loop, window_id, PassMode::LogicOnly);
@@ -299,6 +314,11 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         )
         .min()
         .copied();
+        #[cfg(feature = "wgpu_no_default_features")]
+        let next_repaint_time = next_repaint_time
+            .into_iter()
+            .chain(self.wgpu_repaint_times.iter().map(|&(_, when)| when))
+            .min();
         event_loop.set_control_flow(match next_repaint_time {
             Some(next_repaint_time) => ControlFlow::WaitUntil(next_repaint_time),
             None => ControlFlow::Wait,
@@ -359,6 +379,18 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
 
         event_loop_context::with_event_loop_context(event_loop, move || {
             let event_result = match event {
+                #[cfg(feature = "wgpu_no_default_features")]
+                UserEvent::RequestRepaint {
+                    when,
+                    cumulative_pass_nr: super::winit_integration::WGPU_REPAINT_PASS_NR,
+                    viewport_id,
+                } => {
+                    if let Some(window_id) = self.winit_app.window_id_from_viewport_id(viewport_id)
+                    {
+                        self.wgpu_repaint_times.push((window_id, when));
+                    }
+                    Ok(EventResult::Wait)
+                }
                 UserEvent::RequestRepaint {
                     when,
                     cumulative_pass_nr,

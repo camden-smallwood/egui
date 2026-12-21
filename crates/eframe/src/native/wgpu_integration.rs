@@ -5,7 +5,7 @@
 //! There is a bunch of improvements we could do,
 //! like removing a bunch of `unwraps`.
 
-use core::{cell::RefCell, num::NonZeroU32};
+use core::{cell::RefCell, num::NonZeroU32, time::Duration};
 use std::{rc::Rc, sync::Arc, time::Instant};
 
 use egui_winit::ActionRequested;
@@ -16,11 +16,11 @@ use winit::{
     window::{Window, WindowId},
 };
 
-use ahash::HashMap;
+use ahash::{HashMap, HashSet};
 use egui::{
-    DeferredViewportUiCallback, FullOutput, ImmediateViewport, OrderedViewportIdMap, TexturesDelta,
-    ViewportBuilder, ViewportClass, ViewportId, ViewportIdPair, ViewportIdSet, ViewportInfo,
-    ViewportOutput,
+    DeferredViewportUiCallback, FullOutput, ImmediateViewport, OrderedViewportIdMap, TextureId,
+    TexturesDelta, ViewportBuilder, ViewportClass, ViewportId, ViewportIdPair, ViewportIdSet,
+    ViewportInfo, ViewportOutput,
 };
 #[cfg(feature = "accesskit")]
 use egui_winit::accesskit_winit;
@@ -62,20 +62,15 @@ pub struct WgpuWinitApp<'app> {
 struct WgpuWinitRunning<'app> {
     integration: EpiIntegration,
 
+    /// Painter generation last published to the app, which can skip a device
+    /// that died before the root pass saw it.
+    published_painter_generation: u64,
+
     /// The users application.
     app: Box<dyn 'app + App>,
 
     /// Wrapped in an `Rc<RefCell<…>>` so it can be re-entrantly shared via a weak-pointer.
     shared: Rc<RefCell<SharedState>>,
-
-    pending_deltas: TexturesDelta,
-}
-
-impl Drop for WgpuWinitRunning<'_> {
-    fn drop(&mut self) {
-        // Avoid debug panic when dropping unapplied deltas on teardown
-        self.pending_deltas.clear();
-    }
 }
 
 /// Everything needed by the immediate viewport renderer.\
@@ -85,14 +80,28 @@ impl Drop for WgpuWinitRunning<'_> {
 /// Wrapped in an `Rc<RefCell<…>>` so it can be re-entrantly shared via a weak-pointer.
 pub struct SharedState {
     egui_ctx: egui::Context,
+    repaint_proxy: Arc<Mutex<EventLoopProxy<UserEvent>>>,
     viewports: Viewports,
     painter: egui_wgpu::winit::Painter,
     viewport_from_window: HashMap<WindowId, ViewportId>,
     focused_viewport: Option<ViewportId>,
     resized_viewport: Option<ViewportId>,
 
+    /// Uploads from all passes, and frees whose outermost pass has finished.
+    pending_deltas: TexturesDelta,
+
+    /// An ancestor may still be building a frame that references these textures.
+    immediate_texture_frees: HashSet<TextureId>,
+
     /// Passed on to each [`egui_winit::State`]. See [`NativeOptions::clipboard_shortcuts`].
     clipboard_shortcuts: bool,
+}
+
+impl Drop for SharedState {
+    fn drop(&mut self) {
+        // Avoid debug panic when dropping unapplied deltas on teardown.
+        self.pending_deltas.clear();
+    }
 }
 
 pub type Viewports = egui::OrderedViewportIdMap<Viewport>;
@@ -105,9 +114,6 @@ pub struct Viewport {
     info: ViewportInfo,
     actions_requested: Vec<ActionRequested>,
 
-    /// Any not yet applied deltas for this viewport.
-    pending_delta: TexturesDelta,
-
     /// `None` for sync viewports.
     viewport_ui_cb: Option<Arc<DeferredViewportUiCallback>>,
 
@@ -117,13 +123,37 @@ pub struct Viewport {
 
     /// `window` and `egui_winit` are initialized together.
     egui_winit: Option<egui_winit::State>,
+
+    surface_retry: Option<SurfaceRetry>,
 }
 
-impl Drop for Viewport {
-    fn drop(&mut self) {
-        // Avoid debug panic when dropping unapplied deltas on teardown
-        self.pending_delta.clear();
+struct SurfaceRetry {
+    delay: Duration,
+    at: Instant,
+}
+
+impl SurfaceRetry {
+    fn after_failure(previous: Option<Self>, now: Instant) -> Self {
+        let delay = previous.map_or(Duration::from_millis(250), |retry| {
+            (retry.delay * 2).min(Duration::from_secs(5))
+        });
+        Self {
+            delay,
+            at: now + delay,
+        }
     }
+}
+
+fn request_wgpu_repaint(
+    proxy: &Mutex<EventLoopProxy<UserEvent>>,
+    viewport_id: ViewportId,
+    when: Instant,
+) {
+    let _ = proxy.lock().send_event(UserEvent::RequestRepaint {
+        viewport_id,
+        when,
+        cumulative_pass_nr: winit_integration::WGPU_REPAINT_PASS_NR,
+    });
 }
 
 // ----------------------------------------------------------------------------
@@ -174,6 +204,7 @@ impl<'app> WgpuWinitApp<'app> {
                 &running.integration.egui_ctx,
                 viewport_from_window,
                 painter,
+                &self.repaint_proxy,
                 *clipboard_shortcuts,
             );
         }
@@ -203,6 +234,7 @@ impl<'app> WgpuWinitApp<'app> {
             egui_ctx,
             viewport_from_window,
             painter,
+            &self.repaint_proxy,
             *clipboard_shortcuts,
         );
     }
@@ -252,6 +284,14 @@ impl<'app> WgpuWinitApp<'app> {
                 ..Default::default()
             },
         ));
+        let device_loss_proxy = Arc::clone(&self.repaint_proxy);
+        painter.set_device_loss_wake(move || {
+            request_wgpu_repaint(&device_loss_proxy, ViewportId::ROOT, Instant::now());
+        });
+        let surface_retry_proxy = Arc::clone(&self.repaint_proxy);
+        painter.set_surface_retry_wake(move |viewport_id, at| {
+            request_wgpu_repaint(&surface_retry_proxy, viewport_id, at);
+        });
 
         let mut viewport_info = ViewportInfo::default();
         egui_winit::update_viewport_info(&mut viewport_info, &egui_ctx, &window, true);
@@ -366,12 +406,15 @@ impl<'app> WgpuWinitApp<'app> {
                 viewport_ui_cb: None,
                 window: Some(window),
                 egui_winit: Some(egui_winit),
-                pending_delta: Default::default(),
+                surface_retry: None,
             },
         );
 
         let shared = Rc::new(RefCell::new(SharedState {
             egui_ctx,
+            repaint_proxy: Arc::clone(&self.repaint_proxy),
+            pending_deltas: Default::default(),
+            immediate_texture_frees: Default::default(),
             viewport_from_window,
             viewports,
             painter,
@@ -396,9 +439,9 @@ impl<'app> WgpuWinitApp<'app> {
 
         Ok(self.running.insert(WgpuWinitRunning {
             integration,
+            published_painter_generation: 0,
             app,
             shared,
-            pending_deltas: Default::default(),
         }))
     }
 }
@@ -637,49 +680,51 @@ impl WgpuWinitRunning<'_> {
         let Self {
             app,
             integration,
+            published_painter_generation,
             shared,
-            pending_deltas,
         } = self;
 
         let mut frame_timer = crate::stopwatch::Stopwatch::new();
         frame_timer.start();
 
-        let (viewport_ui_cb, raw_input, is_visible, show_ui) = {
+        let (viewport_ui_cb, raw_input, is_visible, show_ui, recovered) = {
             profiling::scope!("Prepare");
             let mut shared_lock = shared.borrow_mut();
 
             let SharedState {
-                viewports, painter, ..
+                viewports,
+                painter,
+                repaint_proxy,
+                pending_deltas,
+                ..
             } = &mut *shared_lock;
 
-            if viewport_id != ViewportId::ROOT {
-                let Some(viewport) = viewports.get(&viewport_id) else {
+            let recovered = if viewport_id == ViewportId::ROOT {
+                recover_lost_device(painter, viewports, pending_deltas, repaint_proxy)
+            } else {
+                let Some(viewport) = viewports.get_mut(&viewport_id) else {
                     return EventResult::Wait;
                 };
 
                 if viewport.viewport_ui_cb.is_none() {
-                    // This will only happen if this is an immediate viewport.
-                    // That means that the viewport cannot be rendered by itself and needs his parent to be rendered.
-                    if let Some(viewport) = viewports.get(&viewport.ids.parent)
+                    // An immediate viewport paints inside its parent's pass.
+                    viewport.attach_surface(painter, repaint_proxy);
+                    let parent = viewport.ids.parent;
+                    if let Some(viewport) = viewports.get(&parent)
                         && let Some(window) = viewport.window.as_ref()
                     {
                         return EventResult::RepaintNext(window.id());
                     }
                     return EventResult::Wait;
                 }
-            }
-
-            recover_lost_device(
-                painter,
-                viewports,
-                viewport_id,
-                pending_deltas,
-                &mut integration.frame,
-            );
+                false
+            };
 
             let Some(viewport) = viewports.get_mut(&viewport_id) else {
                 return EventResult::Wait;
             };
+
+            viewport.attach_surface(painter, repaint_proxy);
 
             let Viewport {
                 viewport_ui_cb,
@@ -704,23 +749,15 @@ impl WgpuWinitRunning<'_> {
                     .iter()
                     .any(egui_winit::ActionRequested::wants_paint);
 
-            {
-                profiling::scope!("set_window");
-                // Not fatal: the app keeps running, and paints again once there is a surface.
-                // E.g. while the GPU device is lost, or a new one can't present to the window.
-                if let Err(err) =
-                    pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(window))))
-                {
-                    log::error!("set_window failed for viewport {viewport_id:?}: {err}");
-                }
-            }
-
             let Some(egui_winit) = egui_winit.as_mut() else {
                 return EventResult::Wait;
             };
             let mut raw_input = egui_winit.take_egui_input(window);
 
-            let show_ui = mode == PassMode::Full
+            // On macOS, winit queues RedrawRequested itself. If delivery is overdue,
+            // we can run that pass here without waiting for a compositor frame callback.
+            // The visibility check still skips painting a hidden or occluded window.
+            let show_ui = (mode == PassMode::Full || cfg!(target_os = "macos"))
                 && (is_visible || is_viewport_or_descendant_visible(viewports, viewport_id));
 
             integration.pre_update();
@@ -731,7 +768,27 @@ impl WgpuWinitRunning<'_> {
                 .map(|(id, viewport)| (*id, viewport.info.clone()))
                 .collect();
 
-            (viewport_ui_cb, raw_input, is_visible, show_ui)
+            // Publish only a usable replacement, and only on the root pass:
+            // its app logic installs the callback resources for all viewports.
+            let painter_generation = painter.generation();
+            let replacement = if viewport_id == ViewportId::ROOT
+                && painter_generation != *published_painter_generation
+            {
+                painter.render_state()
+            } else {
+                None
+            };
+            let frame = &mut integration.frame;
+            frame.wgpu_recovery_pending = painter.device_lost();
+            if frame.wgpu_recovery_pending {
+                frame.wgpu_render_state = None;
+            } else if let Some(render_state) = replacement {
+                frame.wgpu_render_state = Some(render_state);
+                frame.wgpu_generation += 1;
+                *published_painter_generation = painter_generation;
+            }
+
+            (viewport_ui_cb, raw_input, is_visible, show_ui, recovered)
         };
 
         if !show_ui {
@@ -747,7 +804,7 @@ impl WgpuWinitRunning<'_> {
                 } = integration.update_logic_only(app.as_mut(), raw_input);
 
                 let mut shared_mut = shared.borrow_mut();
-                let SharedState { viewports, .. } = &mut *shared_mut;
+                let viewports = &mut shared_mut.viewports;
 
                 if let Some(viewport) = viewports.get_mut(&viewport_id) {
                     viewport.info.events.clear(); // they should have been processed
@@ -783,7 +840,8 @@ impl WgpuWinitRunning<'_> {
             return if integration.should_close() {
                 EventResult::CloseRequested
             } else {
-                EventResult::Wait
+                let shared = shared.borrow();
+                recovery_repaint(&shared.painter, &shared.viewports, recovered)
             };
         }
 
@@ -802,6 +860,8 @@ impl WgpuWinitRunning<'_> {
             viewports,
             painter,
             viewport_from_window,
+            pending_deltas,
+            immediate_texture_frees,
             ..
         } = &mut *shared_mut;
 
@@ -813,7 +873,8 @@ impl WgpuWinitRunning<'_> {
             viewport_output,
         } = full_output;
 
-        pending_deltas.append(textures_delta);
+        queue_texture_deltas(pending_deltas, immediate_texture_frees, textures_delta);
+        pending_deltas.free.extend(immediate_texture_frees.drain());
 
         remove_viewports_not_in(viewports, painter, viewport_from_window, &viewport_output);
 
@@ -912,8 +973,6 @@ impl WgpuWinitRunning<'_> {
             0.0
         };
 
-        let active_viewports_ids: ViewportIdSet = viewport_output.keys().copied().collect();
-
         handle_viewport_output(
             &integration.egui_ctx,
             &viewport_output,
@@ -921,11 +980,6 @@ impl WgpuWinitRunning<'_> {
             painter,
             viewport_from_window,
         );
-
-        // Prune dead viewports:
-        viewports.retain(|id, _| active_viewports_ids.contains(id));
-        viewport_from_window.retain(|_, id| active_viewports_ids.contains(id));
-        painter.gc_viewports(&active_viewports_ids);
 
         let window = viewport_from_window
             .get(&window_id)
@@ -946,7 +1000,7 @@ impl WgpuWinitRunning<'_> {
         if integration.should_close() {
             EventResult::CloseRequested
         } else {
-            EventResult::Wait
+            recovery_repaint(painter, viewports, recovered)
         }
     }
 
@@ -1117,6 +1171,59 @@ impl WgpuWinitRunning<'_> {
 }
 
 impl Viewport {
+    fn new(
+        ids: ViewportIdPair,
+        class: ViewportClass,
+        builder: ViewportBuilder,
+        viewport_ui_cb: Option<Arc<DeferredViewportUiCallback>>,
+    ) -> Self {
+        Self {
+            ids,
+            class,
+            builder,
+            deferred_commands: vec![],
+            info: Default::default(),
+            actions_requested: Vec::new(),
+            viewport_ui_cb,
+            window: None,
+            egui_winit: None,
+            surface_retry: None,
+        }
+    }
+
+    fn attach_surface(
+        &mut self,
+        painter: &mut egui_wgpu::winit::Painter,
+        repaint_proxy: &Mutex<EventLoopProxy<UserEvent>>,
+    ) {
+        profiling::scope!("set_window");
+        let Some(window) = &self.window else {
+            return;
+        };
+        if painter.device_lost()
+            || self
+                .surface_retry
+                .as_ref()
+                .is_some_and(|retry| Instant::now() < retry.at)
+        {
+            return;
+        }
+
+        let viewport_id = self.ids.this;
+        match pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(window)))) {
+            Ok(()) => self.surface_retry = None,
+            Err(err) => {
+                let retry = SurfaceRetry::after_failure(self.surface_retry.take(), Instant::now());
+                log::warn!(
+                    "set_window failed for viewport {viewport_id:?}: {err}; retrying in {:?}",
+                    retry.delay
+                );
+                request_wgpu_repaint(repaint_proxy, viewport_id, retry.at);
+                self.surface_retry = Some(retry);
+            }
+        }
+    }
+
     /// Forward raw mouse motion to egui.
     ///
     /// Returns the window to repaint if the event was used.
@@ -1152,6 +1259,7 @@ impl Viewport {
         egui_ctx: &egui::Context,
         windows_id: &mut HashMap<WindowId, ViewportId>,
         painter: &mut egui_wgpu::winit::Painter,
+        repaint_proxy: &Mutex<EventLoopProxy<UserEvent>>,
         clipboard_shortcuts: bool,
     ) {
         if self.window.is_some() {
@@ -1167,12 +1275,8 @@ impl Viewport {
                 windows_id.insert(window.id(), viewport_id);
 
                 let window = Arc::new(window);
-
-                if let Err(err) =
-                    pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(&window))))
-                {
-                    log::error!("on set_window: viewport_id {viewport_id:?} {err}");
-                }
+                self.window = Some(Arc::clone(&window));
+                self.attach_surface(painter, repaint_proxy);
 
                 let mut egui_winit = egui_winit::State::new(
                     egui_ctx.clone(),
@@ -1186,7 +1290,6 @@ impl Viewport {
                 self.egui_winit = Some(egui_winit);
 
                 egui_winit::update_viewport_info(&mut self.info, egui_ctx, &window, true);
-                self.window = Some(window);
             }
             Err(err) => {
                 log::error!("Failed to create window: {err}");
@@ -1236,39 +1339,70 @@ fn is_viewport_or_descendant_visible(viewports: &Viewports, viewport_id: Viewpor
     })
 }
 
-/// Replaces a lost GPU device, before the UI of `viewport_id` runs.
-///
-/// Only call this before a root or deferred viewport's pass, never in an immediate viewport:
-/// that paints inside its parent's pass, which would then span two devices.
+/// Replaces a lost GPU device before the root pass, so `App::logic` can initialize
+/// the new renderer before any viewport paints.
 fn recover_lost_device(
     painter: &mut egui_wgpu::winit::Painter,
     viewports: &mut Viewports,
-    viewport_id: ViewportId,
     pending_deltas: &mut TexturesDelta,
-    frame: &mut crate::Frame,
-) {
-    if painter.device_lost()
-        && let Some(window) = viewports
-            .get(&viewport_id)
-            .and_then(|viewport| viewport.window.clone())
-        && pollster::block_on(painter.recover(viewport_id, &window))
-            == egui_wgpu::winit::RecoverOutcome::Recovered
-    {
-        // The whole textures are uploaded again from the next pass on. They include every
-        // update that is still waiting here, so drop those. Keep the frees.
-        pending_deltas.set.clear();
-        for viewport in viewports.values_mut() {
-            viewport.pending_delta.set.clear();
-            if let Some(egui_winit) = &mut viewport.egui_winit
-                && let Some(max_texture_side) = painter.max_texture_side()
-            {
-                egui_winit.set_max_texture_side(max_texture_side);
-            }
-        }
-        frame.wgpu_render_state = painter.render_state();
+    repaint_proxy: &Mutex<EventLoopProxy<UserEvent>>,
+) -> bool {
+    if !painter.device_lost() {
+        return false;
     }
-    frame.wgpu_generation = painter.generation();
-    frame.wgpu_recovery_pending = painter.device_lost();
+    let Some(window) = viewports
+        .get(&ViewportId::ROOT)
+        .and_then(|viewport| viewport.window.clone())
+    else {
+        return false;
+    };
+    if pollster::block_on(painter.recover(ViewportId::ROOT, &window))
+        != egui_wgpu::winit::RecoverOutcome::Recovered
+    {
+        return false;
+    }
+
+    // The whole textures are uploaded again from the next pass on. They include every
+    // update that is still waiting here, so drop those. Keep the frees.
+    pending_deltas.set.clear();
+    for (&id, viewport) in viewports.iter_mut() {
+        viewport.surface_retry = None;
+        if let Some(egui_winit) = &mut viewport.egui_winit
+            && let Some(max_texture_side) = painter.max_texture_side()
+        {
+            egui_winit.set_max_texture_side(max_texture_side);
+        }
+        if id != ViewportId::ROOT && viewport.window.is_some() {
+            // A deferred child's redraw may have been consumed during the retry.
+            // Wake every live child even if it had no surface yet.
+            request_wgpu_repaint(repaint_proxy, id, Instant::now());
+        }
+    }
+    true
+}
+
+/// Keep recovery redrawing the root independently of egui's pass-scoped requests.
+fn recovery_repaint(
+    painter: &egui_wgpu::winit::Painter,
+    viewports: &Viewports,
+    recovered: bool,
+) -> EventResult {
+    // An earlier repaint can consume a scheduled retry. Also queue a follow-up
+    // on success: the root may have recovered in a logic-only pass, and the
+    // painter's egui repaint can be coalesced with a request already serviced.
+    let Some(when) = painter
+        .recovery_retry_at()
+        .or_else(|| recovered.then(Instant::now))
+    else {
+        return EventResult::Wait;
+    };
+    let Some(root) = viewports
+        .get(&ViewportId::ROOT)
+        .and_then(|viewport| viewport.window.as_ref())
+    else {
+        return EventResult::Wait;
+    };
+    EventResult::RepaintAt(root.id(), when)
 }
 
 fn render_immediate_viewport(
@@ -1289,6 +1423,7 @@ fn render_immediate_viewport(
             egui_ctx,
             viewports,
             painter,
+            repaint_proxy,
             viewport_from_window,
             clipboard_shortcuts,
             ..
@@ -1309,6 +1444,7 @@ fn render_immediate_viewport(
                     egui_ctx,
                     viewport_from_window,
                     painter,
+                    repaint_proxy,
                     *clipboard_shortcuts,
                 );
             });
@@ -1350,31 +1486,25 @@ fn render_immediate_viewport(
     let SharedState {
         viewports,
         painter,
+        repaint_proxy,
         viewport_from_window,
+        pending_deltas,
+        immediate_texture_frees,
         ..
     } = &mut *shared_mut;
+
+    queue_texture_deltas(pending_deltas, immediate_texture_frees, textures_delta);
 
     let Some(viewport) = viewports.get_mut(&ids.this) else {
         warn!("Viewport disappeared unexpectedly!");
         return;
     };
-    viewport.pending_delta.append(textures_delta);
+    viewport.attach_surface(painter, repaint_proxy);
 
     viewport.info.events.clear(); // they should have been processed
     let (Some(egui_winit), Some(window)) = (&mut viewport.egui_winit, &viewport.window) else {
         return;
     };
-
-    {
-        profiling::scope!("set_window");
-        if let Err(err) = pollster::block_on(painter.set_window(ids.this, Some(Arc::clone(window))))
-        {
-            log::error!(
-                "when rendering viewport_id={:?}, set_window Error {err}",
-                ids.this
-            );
-        }
-    }
 
     let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
@@ -1392,7 +1522,7 @@ fn render_immediate_viewport(
         pixels_per_point,
         [0.0, 0.0, 0.0, 0.0],
         &clipped_primitives,
-        &mut viewport.pending_delta,
+        pending_deltas,
         screenshot_commands,
         window,
     );
@@ -1408,7 +1538,19 @@ fn render_immediate_viewport(
     );
 }
 
-pub(crate) fn remove_viewports_not_in(
+fn queue_texture_deltas(
+    pending: &mut TexturesDelta,
+    frees: &mut HashSet<TextureId>,
+    mut delta: TexturesDelta,
+) {
+    // Keep uploads in pass completion order regardless of which surface can paint.
+    // A free must not discard an earlier upload: this frame (or an enclosing
+    // immediate viewport's parent) can still sample the texture before submission.
+    frees.extend(delta.free.drain());
+    pending.append(delta);
+}
+
+fn remove_viewports_not_in(
     viewports: &mut Viewports,
     painter: &mut egui_wgpu::winit::Painter,
     viewport_from_window: &mut HashMap<WindowId, ViewportId>,
@@ -1416,7 +1558,6 @@ pub(crate) fn remove_viewports_not_in(
 ) {
     let active_viewports_ids: ViewportIdSet = viewport_output.keys().copied().collect();
 
-    // Prune dead viewports:
     viewports.retain(|id, _| active_viewports_ids.contains(id));
     viewport_from_window.retain(|_, id| active_viewports_ids.contains(id));
     painter.gc_viewports(&active_viewports_ids);
@@ -1502,18 +1643,7 @@ fn initialize_or_update_viewport<'a>(
                 builder.transparent = root_transparent;
             }
             log::debug!("Creating new viewport {:?} ({:?})", ids.this, builder.title);
-            entry.insert(Viewport {
-                ids,
-                class,
-                builder,
-                deferred_commands: vec![],
-                info: Default::default(),
-                actions_requested: Vec::new(),
-                viewport_ui_cb,
-                window: None,
-                egui_winit: None,
-                pending_delta: Default::default(),
-            })
+            entry.insert(Viewport::new(ids, class, builder, viewport_ui_cb))
         }
 
         Entry::Occupied(mut entry) => {
@@ -1534,6 +1664,7 @@ fn initialize_or_update_viewport<'a>(
                 );
                 viewport.window = None;
                 viewport.egui_winit = None;
+                viewport.surface_retry = None;
                 if let Err(err) = pollster::block_on(painter.set_window(viewport.ids.this, None)) {
                     log::error!(
                         "when rendering viewport_id={:?}, set_window Error {err}",
@@ -1546,5 +1677,164 @@ fn initialize_or_update_viewport<'a>(
 
             entry.into_mut()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Color32, ColorImage, TextureOptions, epaint::ImageDelta};
+
+    #[test]
+    fn closing_immediate_child_keeps_texture_available_to_sibling_and_parent() {
+        let reused = TextureId::Managed(1);
+        let previous_free = TextureId::Managed(2);
+        let mut pending = TexturesDelta::default();
+        pending.free(previous_free);
+        let mut nested_frees = HashSet::default();
+
+        let mut closing_child = TexturesDelta::default();
+        closing_child.push(
+            reused,
+            ImageDelta::full(
+                ColorImage::filled([2, 1], Color32::WHITE),
+                TextureOptions::NEAREST,
+            ),
+        );
+        closing_child.free(reused);
+        queue_texture_deltas(&mut pending, &mut nested_frees, closing_child);
+
+        // The child failed before uploading, then closed. Neither its upload nor
+        // its free can depend on that viewport being painted again.
+        assert_eq!(nested_frees, core::iter::once(reused).collect());
+        assert_eq!(pending.free, core::iter::once(previous_free).collect());
+        let uploads = core::mem::take(&mut pending.set);
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[&reused].len(), 1);
+        assert!(uploads[&reused][0].is_whole());
+        let mut resident: HashSet<_> = [reused, previous_free].into_iter().collect();
+
+        // A sibling can upload and submit previous frees, but the parent's
+        // already-built shapes can still reference the closing child's texture.
+        assert!(pending.free.remove(&previous_free));
+        assert!(resident.remove(&previous_free));
+        assert!(pending.is_empty());
+        assert!(resident.contains(&reused));
+
+        pending.free.extend(nested_frees.drain());
+        assert_eq!(pending.free, core::iter::once(reused).collect());
+        assert!(pending.set.is_empty());
+        assert!(resident.contains(&reused));
+        assert!(pending.free.remove(&reused));
+        assert!(resident.remove(&reused));
+        assert!(resident.is_empty());
+        assert!(nested_frees.is_empty());
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn next_successful_viewport_uploads_hidden_root_changes_in_order_once() {
+        let live = TextureId::Managed(1);
+        let orphan = TextureId::Managed(2);
+        let last_use = TextureId::Managed(3);
+        let image = |color| ColorImage::filled([2, 1], color);
+        let patch = |pos, color| {
+            ImageDelta::partial(
+                [pos, 0],
+                ColorImage::filled([1, 1], color),
+                TextureOptions::NEAREST,
+            )
+        };
+        let uploads = |pending: &TexturesDelta, id| {
+            pending.set[&id]
+                .iter()
+                .map(|delta| {
+                    let egui::ImageData::Color(image) = &delta.image;
+                    (delta.pos, image.pixels()[0])
+                })
+                .collect::<Vec<_>>()
+        };
+
+        for (deferred, failed_after_uploading) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut pending = TexturesDelta::default();
+            let mut nested_frees = HashSet::default();
+            let mut hidden_root = TexturesDelta::default();
+            hidden_root.push(
+                live,
+                ImageDelta::full(image(Color32::BLUE), TextureOptions::NEAREST),
+            );
+            hidden_root.push(live, patch(0, Color32::RED));
+            hidden_root.push(
+                orphan,
+                ImageDelta::full(image(Color32::WHITE), TextureOptions::NEAREST),
+            );
+            hidden_root.free(orphan);
+            queue_texture_deltas(&mut pending, &mut nested_frees, hidden_root);
+            pending.free.extend(nested_frees.drain());
+
+            // A painter with no surface can consume uploads but cannot retire frees.
+            // An even earlier failure (e.g. a lost device) consumes neither.
+            let initial = [(None, Color32::BLUE), (Some([0, 0]), Color32::RED)];
+            assert_eq!(uploads(&pending, live), initial);
+            assert_eq!(uploads(&pending, orphan), [(None, Color32::WHITE)]);
+            if failed_after_uploading {
+                pending.set.clear();
+            }
+            assert_eq!(pending.free, core::iter::once(orphan).collect());
+
+            let mut next = TexturesDelta::default();
+            next.push(live, patch(0, Color32::GREEN));
+            next.push(live, patch(1, Color32::YELLOW));
+            next.free(last_use);
+            queue_texture_deltas(&mut pending, &mut nested_frees, next);
+            if deferred {
+                pending.free.extend(nested_frees.drain());
+            }
+            let latest = [
+                (Some([0, 0]), Color32::GREEN),
+                (Some([1, 0]), Color32::YELLOW),
+            ];
+            let expected = if failed_after_uploading {
+                latest.to_vec()
+            } else {
+                [initial, latest].concat()
+            };
+            assert_eq!(uploads(&pending, live), expected);
+            assert_eq!(pending.set.contains_key(&orphan), !failed_after_uploading);
+            assert!(pending.set.remove(&live).is_some());
+            assert_eq!(
+                pending.set.remove(&orphan).is_some(),
+                !failed_after_uploading
+            );
+            assert!(pending.free.remove(&orphan));
+            assert_eq!(pending.free.remove(&last_use), deferred);
+            assert!(pending.is_empty());
+            assert_eq!(nested_frees.contains(&last_use), !deferred);
+            pending.free.extend(nested_frees.drain());
+            assert_eq!(pending.free.remove(&last_use), !deferred);
+            assert!(nested_frees.is_empty());
+            assert!(pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn surface_reattachment_backoff_is_per_viewport_and_capped() {
+        let initial = Instant::now();
+        let mut now = initial;
+        let mut root_retry = None;
+        for millis in [250, 500, 1000, 2000, 4000, 5000, 5000] {
+            let retry = SurfaceRetry::after_failure(root_retry, now);
+            assert_eq!(retry.at - now, Duration::from_millis(millis));
+            // The next attempt takes time; measure its delay from the failure,
+            // not from the last deadline.
+            now = retry.at + Duration::from_millis(30);
+            root_retry = Some(retry);
+        }
+        let child_retry = SurfaceRetry::after_failure(None, now);
+        assert_eq!(child_retry.at - now, Duration::from_millis(250));
+        let root_retry = SurfaceRetry::after_failure(root_retry, now);
+        assert_eq!(root_retry.at - now, Duration::from_secs(5));
     }
 }
