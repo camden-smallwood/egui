@@ -2836,6 +2836,21 @@ impl Context {
         image: impl Into<ImageData>,
         options: TextureOptions,
     ) -> TextureHandle {
+        self.load_texture_with_retention(name, image, options, crate::TextureRetention::Default)
+    }
+
+    /// Like [`Self::load_texture`], with a per-texture CPU image retention policy.
+    ///
+    /// With [`crate::TextureRetention::Recreate`], egui does not keep a CPU copy.
+    /// After device replacement, set a whole image on the handle or load a new texture
+    /// before drawing it again.
+    pub fn load_texture_with_retention(
+        &self,
+        name: impl Into<String>,
+        image: impl Into<ImageData>,
+        options: TextureOptions,
+        retention: crate::TextureRetention,
+    ) -> TextureHandle {
         let name = name.into();
         let image = image.into();
         let max_texture_side = self.input(|i| i.max_texture_side);
@@ -2848,7 +2863,9 @@ impl Context {
             max_texture_side
         );
         let tex_mngr = self.tex_manager();
-        let tex_id = tex_mngr.write().alloc(name, image, options);
+        let tex_id = tex_mngr
+            .write()
+            .alloc_with_retention(name, image, options, retention);
         TextureHandle::new(tex_mngr, tex_id)
     }
 
@@ -2920,16 +2937,15 @@ impl Context {
         self.read(|ctx| Arc::clone(&ctx.tex_manager.0))
     }
 
-    /// Queue a whole upload of every texture egui manages, including the font atlas.
+    /// Queue a whole upload of every managed texture with a CPU copy, including the font atlas.
     ///
     /// For integrations whose painter lost its textures, e.g. after the GPU device was lost
     /// and a new one was made. The uploads arrive in the [`FullOutput::textures_delta`] of
-    /// the next pass. Any `set` deltas the painter did not apply yet are covered by them and
-    /// can be dropped.
+    /// the next pass. Drop any old `set` deltas the painter did not apply yet.
     ///
     /// This needs CPU copies of the textures:
     /// see [`epaint::TextureManager::set_retain_images`]. eframe keeps them with its `wgpu`
-    /// renderer. Textures without a copy are not uploaded.
+    /// renderer by default. Owners of textures without a copy must upload them again.
     ///
     /// Returns how many textures were queued.
     pub fn reupload_all_textures(&self) -> usize {

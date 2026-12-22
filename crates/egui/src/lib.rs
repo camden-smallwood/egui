@@ -465,7 +465,7 @@ pub use epaint::{
         InsertFontFamily, MAX_GLYPH_SIZE, MissingGlyphPolicy, RasterizedGlyph,
         has_emoji_presentation,
     },
-    textures::{TextureFilter, TextureOptions, TextureWrapMode, TexturesDelta},
+    textures::{TextureFilter, TextureOptions, TextureRetention, TextureWrapMode, TexturesDelta},
 };
 
 pub mod text {

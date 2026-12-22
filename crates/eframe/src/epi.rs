@@ -1017,7 +1017,7 @@ impl Frame {
     ///
     /// A GPU device can be lost, e.g. after the computer sleeps, or when the driver resets.
     /// On native, eframe then makes a new device, a new [`egui_wgpu::RenderState`] and a new
-    /// [`egui_wgpu::Renderer`], and uploads the textures egui manages again. The app keeps
+    /// [`egui_wgpu::Renderer`], and uploads retained managed textures again. The app keeps
     /// running, and nothing is painted until the new device is there.
     ///
     /// When this number changes, [`Self::wgpu_render_state`] returns the new render state.
@@ -1027,8 +1027,8 @@ impl Frame {
     /// again, and drawing one only logs a warning until it is registered again, e.g. with
     /// [`egui_wgpu::Renderer::update_egui_texture_from_wgpu_texture`].
     ///
-    /// The managed textures are uploaded from CPU copies that eframe keeps, see
-    /// [`egui::epaint::TextureManager::set_retain_images`].
+    /// Managed textures have CPU copies by default. If you opted out with
+    /// [`egui::TextureRetention::Recreate`], upload those textures again here too.
     ///
     /// Starts at zero, and stays zero on web.
     #[cfg(feature = "wgpu_no_default_features")]

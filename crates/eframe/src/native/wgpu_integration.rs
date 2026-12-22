@@ -1362,8 +1362,8 @@ fn recover_lost_device(
         return false;
     }
 
-    // The whole textures are uploaded again from the next pass on. They include every
-    // update that is still waiting here, so drop those. Keep the frees.
+    // Retained textures are uploaded whole from the next pass on, and owners recreate the
+    // others. Don't send old updates (which may be partial) to the new painter. Keep the frees.
     pending_deltas.set.clear();
     for (&id, viewport) in viewports.iter_mut() {
         viewport.surface_retry = None;

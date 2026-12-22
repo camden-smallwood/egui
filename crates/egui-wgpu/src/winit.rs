@@ -387,8 +387,9 @@ pub enum RecoverOutcome {
 ///   [`wgpu::Instance`], adapter, device, [`RenderState`] and [`crate::Renderer`], and
 ///   the surface of the given window. The other windows get theirs back at their next
 ///   [`Self::set_window`].
-/// * The textures egui manages are uploaded again from their CPU copies, which needs
-///   [`epaint::TextureManager::set_retain_images`]. eframe turns it on.
+/// * Managed textures with CPU copies are uploaded again. eframe enables those copies by
+///   default (see [`epaint::TextureManager::set_retain_images`]). Owners of textures using
+///   [`epaint::textures::TextureRetention::Recreate`] must provide their images again.
 /// * Everything else made on the old device must be made again by its owner, on the new
 ///   [`RenderState`]: e.g. resources in [`crate::Renderer::callback_resources`], and native
 ///   textures registered with [`crate::Renderer::register_native_texture`].

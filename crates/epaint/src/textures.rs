@@ -16,12 +16,12 @@ pub struct TextureManager {
     /// Information about currently allocated textures.
     metas: ahash::HashMap<TextureId, TextureMeta>,
 
-    /// Whether to keep a CPU copy of every allocated texture in [`Self::images`].
+    /// Whether to keep a CPU copy of textures that use the manager's default.
     ///
     /// See [`Self::set_retain_images`].
     retain_images: bool,
 
-    /// The current contents of each allocated texture, kept when [`Self::retain_images`] is on.
+    /// The current contents of textures retained for re-upload.
     ///
     /// Partial updates are applied to these copies, so they always match what the painter
     /// was told to upload. [`Self::request_full_reupload`] uses them to restore the textures
@@ -44,6 +44,19 @@ impl TextureManager {
     ///
     /// The texture is given a retain-count of `1`, requiring one call to [`Self::free`] to free it.
     pub fn alloc(&mut self, name: String, image: ImageData, options: TextureOptions) -> TextureId {
+        self.alloc_with_retention(name, image, options, TextureRetention::Default)
+    }
+
+    /// Allocate a texture with an explicit policy for retaining its CPU image.
+    ///
+    /// See [`Self::alloc`] for the requirements on the first texture.
+    pub fn alloc_with_retention(
+        &mut self,
+        name: String,
+        image: ImageData,
+        options: TextureOptions,
+        retention: TextureRetention,
+    ) -> TextureId {
         let id = TextureId::Managed(self.next_id);
         self.next_id += 1;
 
@@ -53,9 +66,10 @@ impl TextureManager {
             bytes_per_pixel: image.bytes_per_pixel(),
             retain_count: 1,
             options,
+            retention,
         });
 
-        if self.retain_images {
+        if self.retain_images && retention == TextureRetention::Default {
             self.images.insert(id, image.clone());
         }
         self.delta.push(id, ImageDelta::full(image, options));
@@ -67,17 +81,25 @@ impl TextureManager {
     pub fn set(&mut self, id: TextureId, delta: ImageDelta) {
         if let Some(meta) = self.metas.get_mut(&id) {
             if let Some(pos) = delta.pos {
-                debug_assert!(
-                    pos[0] + delta.image.width() <= meta.resolution[0]
-                        && pos[1] + delta.image.height() <= meta.resolution[1],
-                    "Partial texture update is outside the bounds of texture {id:?}",
-                );
+                let size = delta.image.resolution();
+                let fits = (0..2).all(|axis| {
+                    pos[axis] <= meta.resolution[axis]
+                        && size[axis] <= meta.resolution[axis] - pos[axis]
+                });
+                if !fits {
+                    debug_assert!(
+                        false,
+                        "Partial texture update is outside the bounds of texture {id:?}",
+                    );
+                    return;
+                }
             } else {
                 // whole update
                 meta.resolution = delta.image.resolution();
                 meta.bytes_per_pixel = delta.image.bytes_per_pixel();
             }
-            if self.retain_images {
+            meta.options = delta.options;
+            if self.retain_images && meta.retention == TextureRetention::Default {
                 if let Some(pos) = delta.pos {
                     if let Some(image) = self.images.get_mut(&id) {
                         apply_partial_delta(image, pos, &delta.image);
@@ -121,11 +143,11 @@ impl TextureManager {
         }
     }
 
-    /// Keep a CPU copy of every allocated texture, or stop doing so.
+    /// Keep CPU copies of textures that use [`TextureRetention::Default`], or stop doing so.
     ///
-    /// Off by default. With it on, [`Self::request_full_reupload`] can restore every texture
+    /// Off by default. With it on, [`Self::request_full_reupload`] can restore these textures
     /// in a new painter, e.g. after a lost GPU device, including the font atlas.
-    /// The cost is memory: about the size of all allocated textures.
+    /// The cost is memory: about the size of the retained textures.
     /// The copies share their pixels with the images given to [`Self::alloc`] and
     /// [`Self::set`] until a partial update changes them.
     ///
@@ -138,7 +160,7 @@ impl TextureManager {
         }
     }
 
-    /// Does this keep a CPU copy of every allocated texture? See [`Self::set_retain_images`].
+    /// Does this keep CPU copies by default? See [`Self::set_retain_images`].
     pub fn retains_images(&self) -> bool {
         self.retain_images
     }
@@ -156,7 +178,8 @@ impl TextureManager {
     /// texture, from the copy kept by [`Self::set_retain_images`]. That copy already includes
     /// every queued update. Queued frees are kept.
     ///
-    /// Textures without a copy (retention was off when they were last set) are not queued.
+    /// Textures without a copy are not queued. Their owners must send a whole image before
+    /// sending partial updates or drawing them on the new painter.
     /// Returns how many textures were queued.
     pub fn request_full_reupload(&mut self) -> usize {
         self.delta.set.clear();
@@ -197,16 +220,13 @@ impl TextureManager {
 fn apply_partial_delta(image: &mut ImageData, pos: [usize; 2], patch: &ImageData) {
     match (image, patch) {
         (ImageData::Color(image), ImageData::Color(patch)) => {
-            let image = alloc::sync::Arc::make_mut(image);
             let [x, y] = pos;
-            let [image_width, image_height] = image.resolution();
-            let [patch_width, patch_height] = patch.resolution();
-            if patch_width == 0 || image_width < x + patch_width || image_height < y + patch_height
-            {
-                // `set` already debug-asserts this. Painters reject it too, so keep the copy.
+            let image_width = image.width();
+            let patch_width = patch.width();
+            if patch_width == 0 {
                 return;
             }
-            let pixels = image.pixels_mut();
+            let pixels = alloc::sync::Arc::make_mut(image).pixels_mut();
             for (row, src) in patch.pixels().chunks_exact(patch_width).enumerate() {
                 let dst = (y + row) * image_width + x;
                 pixels[dst..dst + patch_width].copy_from_slice(src);
@@ -219,6 +239,17 @@ impl Drop for TextureManager {
     fn drop(&mut self) {
         self.delta.clear(); // Prevent a debug panic on application shutdown
     }
+}
+
+/// Whether to keep a managed texture's CPU image for restoring it on a new painter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextureRetention {
+    /// Use the texture manager's setting (see [`TextureManager::set_retain_images`]).
+    #[default]
+    Default,
+    /// Never retain a CPU image. After a device replacement, the owner must upload a
+    /// whole image again before drawing the texture or sending partial updates.
+    Recreate,
 }
 
 /// Meta-data about an allocated texture.
@@ -238,6 +269,9 @@ pub struct TextureMeta {
 
     /// The texture filtering mode to use when rendering.
     pub options: TextureOptions,
+
+    /// Whether this texture participates in CPU image retention.
+    pub retention: TextureRetention,
 }
 
 impl TextureMeta {
@@ -567,6 +601,47 @@ mod tests {
         ]);
         let ImageData::Color(retained) = manager.retained_image(id).unwrap();
         assert_eq!(**retained, expected);
+    }
+
+    #[test]
+    fn recreate_textures_keep_no_copy_and_drop_old_partials_at_reupload() {
+        let mut manager = TextureManager::default();
+        manager.set_retain_images(true);
+        let image = || filled([2, 2], Color32::BLACK);
+        let kept = manager.alloc("kept".to_owned(), image().into(), TextureOptions::LINEAR);
+        let recreated = manager.alloc_with_retention(
+            "recreated".to_owned(),
+            image().into(),
+            TextureOptions::LINEAR,
+            TextureRetention::Recreate,
+        );
+        assert!(manager.retained_image(recreated).is_none());
+        manager.set(recreated, ImageDelta::full(image(), TextureOptions::LINEAR));
+        let patch = || {
+            ImageDelta::partial(
+                [1, 1],
+                filled([1, 1], Color32::WHITE),
+                TextureOptions::NEAREST,
+            )
+        };
+        manager.set(recreated, patch());
+        let mut live = take(&mut manager);
+        assert!(live.set[&recreated][0].is_whole());
+        assert_eq!(live.set[&recreated][1].pos, Some([1, 1]));
+        live.clear();
+
+        manager.set(kept, patch());
+        manager.set(recreated, patch());
+        assert!(manager.retained_image(recreated).is_none());
+        assert_eq!(manager.request_full_reupload(), 1);
+        let mut recovered = take(&mut manager);
+        assert!(!recovered.set.contains_key(&recreated));
+        let whole = &recovered.set[&kept][0];
+        assert!(whole.is_whole());
+        assert_eq!(whole.options, TextureOptions::NEAREST);
+        let ImageData::Color(image) = &whole.image;
+        assert_eq!(image.pixels()[3], Color32::WHITE);
+        recovered.clear();
     }
 
     #[test]
