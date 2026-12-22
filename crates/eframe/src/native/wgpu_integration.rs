@@ -1506,26 +1506,37 @@ fn render_immediate_viewport(
         return;
     };
 
-    let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
+    // As for every other viewport: a hidden window is not painted, since nothing would be
+    // shown, unless someone wants the pixels anyway. Its texture updates stay queued.
+    let is_visible = viewport.info.visible().unwrap_or(true)
+        || viewport
+            .actions_requested
+            .iter()
+            .any(ActionRequested::wants_paint);
 
-    let mut screenshot_commands = vec![];
-    viewport.actions_requested.retain(|cmd| {
-        if let ActionRequested::Screenshot(callback) = cmd {
-            screenshot_commands.push(callback.clone());
-            false
-        } else {
-            true
-        }
-    });
-    painter.paint_and_update_textures(
-        ids.this,
-        pixels_per_point,
-        [0.0, 0.0, 0.0, 0.0],
-        &clipped_primitives,
-        pending_deltas,
-        screenshot_commands,
-        window,
-    );
+    if is_visible {
+        let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
+
+        let mut screenshot_commands = vec![];
+        viewport.actions_requested.retain(|cmd| match cmd {
+            ActionRequested::Screenshot(callback) => {
+                screenshot_commands.push(callback.clone());
+                false
+            }
+            // Painting this frame is all it asked for.
+            ActionRequested::PaintWhileHidden => false,
+            _ => true,
+        });
+        painter.paint_and_update_textures(
+            ids.this,
+            pixels_per_point,
+            [0.0, 0.0, 0.0, 0.0],
+            &clipped_primitives,
+            pending_deltas,
+            screenshot_commands,
+            window,
+        );
+    }
 
     egui_winit.handle_platform_output(window, platform_output);
 
